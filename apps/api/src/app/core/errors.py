@@ -27,6 +27,7 @@ from app.services.credential_encryption import (
     CredentialEncryptionError,
     CredentialPayloadError,
 )
+from app.services.execution.errors import SyncExecutionError
 
 _TRACEBACK_OR_PATH_RE = re.compile(
     r"(traceback \(most recent call last\)|file \"[^\"]+\", line \d+"
@@ -101,6 +102,7 @@ def _format_validation_error_summary(
     exc: RequestValidationError,
     *,
     is_mapping_route: bool = False,
+    is_pipeline_route: bool = False,
 ) -> tuple[ConnectionTestErrorCode, str, int]:
     """Derive a safe error code, message, and HTTP status without exposing input values."""
     errors = exc.errors()
@@ -112,7 +114,7 @@ def _format_validation_error_summary(
                 status.HTTP_400_BAD_REQUEST,
             )
 
-    if not is_mapping_route:
+    if not is_mapping_route and not is_pipeline_route:
         for err in errors:
             loc = err.get("loc", ())
             err_type = str(err.get("type", ""))
@@ -126,7 +128,9 @@ def _format_validation_error_summary(
 
     # Extract only safe field locations and sanitized messages; never include `input`.
     safe_details: list[str] = []
-    mapped_error_code: ConnectionTestErrorCode | str = "INVALID_CONFIGURATION"
+    mapped_error_code: ConnectionTestErrorCode | str = (
+        "INVALID_PIPELINE_CONFIG" if is_pipeline_route else "INVALID_CONFIGURATION"
+    )
     for err in errors[:3]:
         loc_parts = [str(part) for part in err.get("loc", ()) if part != "body"]
         # Filter out discriminated-union branch tags in loc when possible for readability.
@@ -156,7 +160,12 @@ def _format_validation_error_summary(
         else:
             safe_details.append(msg)
 
-    prefix = "Invalid mapping request" if is_mapping_route else "Invalid connection configuration"
+    if is_mapping_route:
+        prefix = "Invalid mapping request"
+    elif is_pipeline_route:
+        prefix = "Invalid pipeline configuration"
+    else:
+        prefix = "Invalid connection configuration"
     summary = "; ".join(safe_details) if safe_details else f"{prefix}."
     return (
         mapped_error_code,
@@ -217,23 +226,47 @@ async def connection_api_exception_handler(
     )
 
 
+async def sync_execution_exception_handler(
+    request: Request, exc: SyncExecutionError
+) -> JSONResponse:
+    """Return normalized, secret-free error JSON for domain-level SyncExecutionError."""
+    return _build_api_error_response(
+        request,
+        http_status=exc.http_status,
+        error_code=exc.error_code,
+        message=exc.message,
+        fallback="Pipeline execution request could not be completed.",
+    )
+
+
 async def validation_exception_handler(
     request: Request, exc: RequestValidationError
 ) -> JSONResponse:
     """Return normalized errors without leaking raw input or secrets."""
     is_mapping_route = request.url.path.startswith("/api/v1/mappings")
+    is_pipeline_route = request.url.path.startswith(
+        "/api/v1/pipelines"
+    ) or request.url.path.startswith("/api/v1/runs")
     error_code, message, http_status = _format_validation_error_summary(
         exc,
         is_mapping_route=is_mapping_route,
+        is_pipeline_route=is_pipeline_route,
+    )
+    fallback = (
+        "Invalid mapping request."
+        if is_mapping_route
+        else (
+            "Invalid pipeline configuration."
+            if is_pipeline_route
+            else "Invalid connection configuration."
+        )
     )
     return _build_api_error_response(
         request,
         http_status=http_status,
         error_code=error_code,
         message=message,
-        fallback="Invalid mapping request."
-        if is_mapping_route
-        else "Invalid connection configuration.",
+        fallback=fallback,
     )
 
 

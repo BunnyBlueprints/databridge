@@ -13,6 +13,8 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from app.api.routes.connections import router as connections_router
 from app.api.routes.health import router as health_router
 from app.api.routes.mappings import router as mappings_router
+from app.api.routes.pipelines import router as pipelines_router
+from app.api.routes.runs import router as runs_router
 from app.api.routes.schemas import router as schemas_router
 from app.core.config import Settings, get_settings
 from app.core.errors import (
@@ -21,6 +23,7 @@ from app.core.errors import (
     credential_exception_handler,
     database_exception_handler,
     http_exception_handler,
+    sync_execution_exception_handler,
     unhandled_exception_handler,
     utc_iso_timestamp,
     validation_exception_handler,
@@ -28,10 +31,14 @@ from app.core.errors import (
 from app.core.logging import configure_logging
 from app.db.errors import DatabaseError
 from app.db.pool import DatabaseManager
+from app.repositories.checkpoints import SyncCheckpointRepository
 from app.repositories.connections import ConnectionRepository
 from app.repositories.credentials import CredentialRepository
+from app.repositories.cursors import PipelineCursorRepository
 from app.repositories.mappings import MappingRepository
+from app.repositories.pipelines import PipelineRepository
 from app.repositories.schemas import SchemaRepository
+from app.repositories.sync_runs import SyncRunRepository
 from app.schemas.connections import ApiErrorResponse, ConnectionApiError
 from app.services.connection_service import ConnectionService
 from app.services.connection_test_service import ConnectionTestService
@@ -44,7 +51,12 @@ from app.services.discovery.registry import (
     create_default_discoverer_registry,
 )
 from app.services.discovery.service import SchemaDiscoveryService
+from app.services.execution.errors import SyncExecutionError
+from app.services.execution.extractors import ExtractorRegistry
+from app.services.execution.service import SyncExecutionService
+from app.services.execution.writers import DestinationWriterRegistry
 from app.services.mappings import MappingService
+from app.services.pipelines import PipelineService
 from app.services.testers.registry import (
     ConnectorTesterRegistry,
     create_default_tester_registry,
@@ -153,6 +165,8 @@ def create_app(
     database_manager: DatabaseManager | None = None,
     credential_encryption_service: CredentialEncryptionService | None = None,
     discoverer_registry: ConnectorDiscovererRegistry | None = None,
+    extractor_registry: ExtractorRegistry | None = None,
+    writer_registry: DestinationWriterRegistry | None = None,
 ) -> FastAPI:
     """Create and configure the FastAPI application instance."""
     resolved_settings = settings or get_settings()
@@ -170,9 +184,12 @@ def create_app(
     @asynccontextmanager
     async def lifespan(application: FastAPI) -> AsyncIterator[None]:
         await application.state.database_manager.startup()
+        if getattr(application.state.database_manager, "is_open", False):
+            await application.state.sync_execution_service.recover_interrupted_runs()
         try:
             yield
         finally:
+            await application.state.sync_execution_service.shutdown_active_runs()
             await application.state.database_manager.shutdown()
 
     docs_url = "/docs" if resolved_settings.enable_api_docs else None
@@ -201,6 +218,10 @@ def create_app(
     credential_repo = CredentialRepository(resolved_db_manager)
     schema_repo = SchemaRepository(resolved_db_manager)
     mapping_repo = MappingRepository(resolved_db_manager)
+    pipeline_repo = PipelineRepository(resolved_db_manager)
+    sync_run_repo = SyncRunRepository(resolved_db_manager)
+    cursor_repo = PipelineCursorRepository(resolved_db_manager)
+    checkpoint_repo = SyncCheckpointRepository(resolved_db_manager)
     connection_service = ConnectionService(
         connection_repo=connection_repo,
         credential_repo=credential_repo,
@@ -227,6 +248,28 @@ def create_app(
         connection_repo=connection_repo,
         schema_repo=schema_repo,
         mapping_repo=mapping_repo,
+        pipeline_repo=pipeline_repo if isinstance(resolved_db_manager, DatabaseManager) else None,
+    )
+    pipeline_service = PipelineService(
+        connection_repo=connection_repo,
+        schema_repo=schema_repo,
+        mapping_repo=mapping_repo,
+        pipeline_repo=pipeline_repo,
+        cursor_repo=cursor_repo if isinstance(resolved_db_manager, DatabaseManager) else None,
+        sync_run_repo=sync_run_repo if isinstance(resolved_db_manager, DatabaseManager) else None,
+    )
+    sync_execution_service = SyncExecutionService(
+        pipeline_repo=pipeline_repo,
+        connection_repo=connection_repo,
+        credential_repo=credential_repo,
+        schema_repo=schema_repo,
+        mapping_repo=mapping_repo,
+        sync_run_repo=sync_run_repo,
+        cursor_repo=cursor_repo,
+        checkpoint_repo=checkpoint_repo,
+        encryption_service=resolved_encryption_service,
+        extractor_registry=extractor_registry,
+        writer_registry=writer_registry,
     )
 
     application.state.settings = resolved_settings
@@ -239,9 +282,15 @@ def create_app(
     application.state.credential_repository = credential_repo
     application.state.schema_repository = schema_repo
     application.state.mapping_repository = mapping_repo
+    application.state.pipeline_repository = pipeline_repo
+    application.state.sync_run_repository = sync_run_repo
+    application.state.cursor_repository = cursor_repo
+    application.state.checkpoint_repository = checkpoint_repo
     application.state.connection_service = connection_service
     application.state.schema_discovery_service = schema_discovery_service
     application.state.mapping_service = mapping_service
+    application.state.pipeline_service = pipeline_service
+    application.state.sync_execution_service = sync_execution_service
 
     application.add_middleware(
         RequestSizeLimitMiddleware,
@@ -256,6 +305,7 @@ def create_app(
     )
 
     application.add_exception_handler(ConnectionApiError, connection_api_exception_handler)  # type: ignore[arg-type]
+    application.add_exception_handler(SyncExecutionError, sync_execution_exception_handler)  # type: ignore[arg-type]
     application.add_exception_handler(RequestValidationError, validation_exception_handler)  # type: ignore[arg-type]
     application.add_exception_handler(StarletteHTTPException, http_exception_handler)  # type: ignore[arg-type]
     application.add_exception_handler(DatabaseError, database_exception_handler)  # type: ignore[arg-type]
@@ -266,6 +316,8 @@ def create_app(
     application.include_router(connections_router)
     application.include_router(schemas_router)
     application.include_router(mappings_router)
+    application.include_router(pipelines_router)
+    application.include_router(runs_router)
 
     return application
 

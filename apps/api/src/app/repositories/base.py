@@ -26,6 +26,22 @@ _UNIQUE_CONSTRAINT_MESSAGES: dict[str, tuple[str, str]] = {
         "DUPLICATE_MAPPING",
         "A mapping with this name already exists.",
     ),
+    "uq_pipelines_lower_name": (
+        "DUPLICATE_PIPELINE",
+        "A pipeline with this name already exists.",
+    ),
+    "uq_sync_runs_active_per_pipeline": (
+        "PIPELINE_RUN_ALREADY_ACTIVE",
+        "An active execution run is already in progress for this pipeline.",
+    ),
+    "uq_sync_checkpoints_run_seq": (
+        "DUPLICATE_CHECKPOINT",
+        "A checkpoint already exists for this sync run and batch sequence.",
+    ),
+    "uq_sync_checkpoints_run_idem": (
+        "DUPLICATE_CHECKPOINT",
+        "A checkpoint with this idempotency identity already exists for this sync run.",
+    ),
     "uq_mapping_rules_destination": (
         "DUPLICATE_DESTINATION_FIELD",
         "Duplicate mapping rule for destination field.",
@@ -52,6 +68,14 @@ _CONNECTION_IN_USE_CONSTRAINTS = frozenset(
     {
         "mappings_source_connection_id_fkey",
         "mappings_destination_connection_id_fkey",
+        "pipelines_source_connection_id_fkey",
+        "pipelines_destination_connection_id_fkey",
+    }
+)
+
+_MAPPING_IN_USE_CONSTRAINTS = frozenset(
+    {
+        "pipelines_mapping_id_fkey",
     }
 )
 
@@ -80,8 +104,14 @@ def translate_db_error(exc: Exception) -> DatabaseError:
         constraint = _extract_constraint_name(exc)
         if constraint in _CONNECTION_IN_USE_CONSTRAINTS:
             return DatabaseConflictError(
-                "Connection is referenced by one or more saved mappings and cannot be deleted.",
+                "Connection is referenced by one or more saved mappings or pipelines and cannot "
+                "be deleted.",
                 error_code="CONNECTION_IN_USE",
+            )
+        if constraint in _MAPPING_IN_USE_CONSTRAINTS:
+            return DatabaseConflictError(
+                "Mapping is referenced by one or more saved pipelines and cannot be deleted.",
+                error_code="MAPPING_IN_USE",
             )
         return DatabaseConflictError(
             "Database integrity constraint violated.",
