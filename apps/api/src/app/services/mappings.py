@@ -7,6 +7,7 @@ from fastapi import status
 
 from app.repositories.connections import ConnectionRepository
 from app.repositories.mappings import MappingRepository
+from app.repositories.pipelines import PipelineRepository
 from app.repositories.schemas import SchemaRepository
 from app.schemas.connections import ConnectionApiError
 from app.schemas.mappings import (
@@ -88,10 +89,12 @@ class MappingService:
         connection_repo: ConnectionRepository,
         schema_repo: SchemaRepository,
         mapping_repo: MappingRepository,
+        pipeline_repo: PipelineRepository | None = None,
     ) -> None:
         self._connection_repo = connection_repo
         self._schema_repo = schema_repo
         self._mapping_repo = mapping_repo
+        self._pipeline_repo = pipeline_repo
 
     async def create_mapping(self, payload: MappingCreate) -> MappingResponse:
         """Verify connections, discovered objects, and rule fields, then persist mapping."""
@@ -318,6 +321,8 @@ class MappingService:
                 message="Mapping not found.",
                 http_status=status.HTTP_404_NOT_FOUND,
             )
+        if updated.status != "valid" and self._pipeline_repo is not None:
+            await self._pipeline_repo.reset_ready_status_for_mapping(canonical_id)
         logger.info(
             "Mapping updated: id=%s rules=%d version=%d",
             updated.id,
@@ -381,6 +386,8 @@ class MappingService:
                 message="Mapping not found.",
                 http_status=status.HTTP_404_NOT_FOUND,
             )
+        if updated.status != "valid" and self._pipeline_repo is not None:
+            await self._pipeline_repo.reset_ready_status_for_mapping(canonical_id)
 
         logger.info(
             "Mapping validated: id=%s version=%d status=%s errors=%d warnings=%d drift=%s",
