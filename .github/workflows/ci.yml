@@ -1,0 +1,168 @@
+name: DataBridge CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  backend-checks:
+    name: Backend Lint, Unit & Live DB Tests
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: databridge
+          POSTGRES_PASSWORD: ci_postgres_password
+          POSTGRES_DB: databridge_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U databridge -d databridge_test"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+      mongodb:
+        image: mongo:8
+        ports:
+          - 27017:27017
+        options: >-
+          --health-cmd="mongosh --quiet --eval 'db.runCommand({ ping: 1 }).ok' | grep -q 1"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python & uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+          working-directory: apps/api
+          enable-cache: true
+
+      - name: Install backend dependencies
+        working-directory: apps/api
+        run: uv sync --frozen --dev
+
+      - name: Check formatting & lint (Ruff)
+        working-directory: apps/api
+        run: |
+          uv run ruff format --check src tests
+          uv run ruff check src tests
+
+      - name: Apply forward-only migrations & check status
+        working-directory: apps/api
+        env:
+          DATABASE_URL: postgresql://databridge:ci_postgres_password@127.0.0.1:5432/databridge_test
+          CREDENTIAL_ENCRYPTION_KEYS: '{"v1":"MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY="}'
+          CREDENTIAL_ACTIVE_KEY_ID: v1
+        run: |
+          uv run python -m app.db.cli migrate
+          uv run python -m app.db.cli status
+
+      - name: Run complete pytest suite (offline + live PG16 & MongoDB 8)
+        working-directory: apps/api
+        env:
+          DATABRIDGE_TEST_DATABASE_URL: postgresql://databridge:ci_postgres_password@127.0.0.1:5432/databridge_test
+          DATABRIDGE_TEST_MONGO_URI: mongodb://127.0.0.1:27017/databridge_test
+        run: uv run pytest -v
+
+      - name: Verify backup & restore scripts
+        env:
+          PG_URL: postgresql://databridge:ci_postgres_password@127.0.0.1:5432/databridge_test
+          RESTORE_URL: postgresql://databridge:ci_postgres_password@127.0.0.1:5432/databridge_restore_ci
+        run: |
+          bash -n scripts/backup_metadata.sh
+          bash -n scripts/restore_metadata.sh
+          DATABASE_URL="$PG_URL" ./scripts/backup_metadata.sh /tmp/ci_databridge_backup.dump --force
+          psql postgresql://databridge:ci_postgres_password@127.0.0.1:5432/postgres -c "CREATE DATABASE databridge_restore_ci OWNER databridge;"
+          DATABASE_URL="$RESTORE_URL" SCHEDULER_ENABLED=false ./scripts/restore_metadata.sh /tmp/ci_databridge_backup.dump --yes-restore
+
+  frontend-checks:
+    name: Frontend Lint, Unit Tests, Typecheck & Build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+
+      - name: Install workspace dependencies
+        run: npm ci
+
+      - name: Lint, test, typecheck & production build
+        working-directory: apps/web
+        run: |
+          npm run lint
+          npm run test
+          npx tsc --noEmit
+          npm run build
+
+  e2e-and-compose:
+    name: Browser E2E & Compose Validation
+    runs-on: ubuntu-latest
+    needs: [backend-checks, frontend-checks]
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: databridge
+          POSTGRES_PASSWORD: ci_postgres_password
+          POSTGRES_DB: databridge_e2e
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U databridge -d databridge_e2e"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Validate Docker Compose syntax
+        env:
+          POSTGRES_PASSWORD: ci_postgres_password
+          CREDENTIAL_ENCRYPTION_KEYS: '{"k1":"MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY="}'
+        run: docker compose config -q
+
+      - name: Set up Python & uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+          working-directory: apps/api
+          enable-cache: true
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+
+      - name: Install dependencies & Chromium
+        run: |
+          cd apps/api && uv sync --frozen --dev && cd ../..
+          npm ci
+          npx playwright install --with-deps chromium
+
+      - name: Run Task 12 Browser E2E Suite
+        env:
+          DATABASE_URL: postgresql://databridge:ci_postgres_password@127.0.0.1:5432/databridge_e2e
+        run: bash scripts/run_task12_e2e.sh

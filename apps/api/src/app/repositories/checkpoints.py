@@ -6,7 +6,7 @@ from uuid import UUID, uuid4
 
 from psycopg.types.json import Jsonb
 
-from app.db.errors import DatabaseError
+from app.db.errors import DatabaseConflictError, DatabaseError
 from app.repositories.base import BaseRepository, translate_db_error
 from app.schemas.sync_runs import (
     CheckpointState,
@@ -181,6 +181,7 @@ class SyncCheckpointRepository(BaseRepository):
         idempotency_strategy: str,
         recovery_metadata: dict[str, Any] | None = None,
         checkpoint_id: str | None = None,
+        expected_claim_id: str | None = None,
         conn: Any | None = None,
     ) -> SyncCheckpointResponse:
         """Insert a new unique batch checkpoint (raises DUPLICATE_CHECKPOINT on conflict)."""
@@ -203,6 +204,24 @@ class SyncCheckpointRepository(BaseRepository):
 
         async def _run(active_conn: Any) -> SyncCheckpointResponse:
             try:
+                if expected_claim_id is not None:
+                    cur_own = await active_conn.execute(
+                        """
+                        SELECT id FROM sync_runs
+                        WHERE id = %s
+                          AND recovery_claim_id = %s::uuid
+                          AND (
+                              recovery_lease_expires_at IS NULL
+                              OR recovery_lease_expires_at >= NOW()
+                          )
+                        """,
+                        (run_id, expected_claim_id),
+                    )
+                    if await cur_own.fetchone() is None:
+                        raise DatabaseConflictError(
+                            "Run execution lease expired before checkpoint insert.",
+                            error_code="STALE_RECOVERY_CLAIM",
+                        )
                 cur = await active_conn.execute(_INSERT_CHECKPOINT_SQL, params)
                 row = await cur.fetchone()
                 if row is None:
@@ -225,6 +244,7 @@ class SyncCheckpointRepository(BaseRepository):
         rows_extracted: int,
         rows_transformed: int,
         recovery_metadata: dict[str, Any] | None = None,
+        expected_claim_id: str | None = None,
         conn: Any | None = None,
     ) -> SyncCheckpointResponse | None:
         """Transition a retry_pending/ambiguous checkpoint back to processing for replay."""
@@ -232,6 +252,25 @@ class SyncCheckpointRepository(BaseRepository):
 
         async def _run(active_conn: Any) -> SyncCheckpointResponse | None:
             try:
+                if expected_claim_id is not None:
+                    cur_own = await active_conn.execute(
+                        """
+                        SELECT c.id FROM sync_checkpoints c
+                        JOIN sync_runs r ON r.id = c.run_id
+                        WHERE c.id = %s
+                          AND r.recovery_claim_id = %s::uuid
+                          AND (
+                              r.recovery_lease_expires_at IS NULL
+                              OR r.recovery_lease_expires_at >= NOW()
+                          )
+                        """,
+                        (checkpoint_id, expected_claim_id),
+                    )
+                    if await cur_own.fetchone() is None:
+                        raise DatabaseConflictError(
+                            "Run execution lease expired before checkpoint replay.",
+                            error_code="STALE_RECOVERY_CLAIM",
+                        )
                 cur = await active_conn.execute(_REOPEN_CHECKPOINT_SQL, params)
                 row = await cur.fetchone()
                 return _row_to_checkpoint(row) if row is not None else None
@@ -253,6 +292,7 @@ class SyncCheckpointRepository(BaseRepository):
         rows_updated: int,
         rows_skipped: int,
         recovery_metadata: dict[str, Any] | None = None,
+        expected_claim_id: str | None = None,
         conn: Any | None = None,
     ) -> SyncCheckpointResponse | None:
         """Mark an existing checkpoint committed strictly after destination write succeeds."""
@@ -266,6 +306,25 @@ class SyncCheckpointRepository(BaseRepository):
 
         async def _run(active_conn: Any) -> SyncCheckpointResponse | None:
             try:
+                if expected_claim_id is not None:
+                    cur_own = await active_conn.execute(
+                        """
+                        SELECT c.id FROM sync_checkpoints c
+                        JOIN sync_runs r ON r.id = c.run_id
+                        WHERE c.id = %s
+                          AND r.recovery_claim_id = %s::uuid
+                          AND (
+                              r.recovery_lease_expires_at IS NULL
+                              OR r.recovery_lease_expires_at >= NOW()
+                          )
+                        """,
+                        (checkpoint_id, expected_claim_id),
+                    )
+                    if await cur_own.fetchone() is None:
+                        raise DatabaseConflictError(
+                            "Run execution lease expired before checkpoint commit.",
+                            error_code="STALE_RECOVERY_CLAIM",
+                        )
                 cur = await active_conn.execute(_MARK_COMMITTED_SQL, params)
                 row = await cur.fetchone()
                 return _row_to_checkpoint(row) if row is not None else None

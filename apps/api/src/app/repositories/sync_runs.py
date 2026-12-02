@@ -96,11 +96,12 @@ _INSERT_RUN_SQL = """
         schedule_id,
         scheduled_job_id,
         scheduled_for,
-        dispatch_delay_ms
+        dispatch_delay_ms,
+        owner_instance_id
     )
     VALUES (
         %s, %s, %s, %s, %s, %s, 'pending', %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
-        %s, %s, %s, %s
+        %s, %s, %s, %s, %s::uuid
     )
     RETURNING __RET__
 """.replace("__RET__", _RUN_RETURNING_COLS)
@@ -143,9 +144,27 @@ _MARK_RUNNING_SQL = """
         updated_at = NOW()
     WHERE id = %s
       AND status IN ('pending', 'retrying', 'recovering')
-      AND (%s::uuid IS NULL OR recovery_claim_id = %s::uuid)
+      AND (
+          (%s::uuid IS NULL AND recovery_claim_id IS NULL)
+          OR (
+              recovery_claim_id = %s::uuid
+              AND (recovery_lease_expires_at IS NULL OR recovery_lease_expires_at >= NOW())
+          )
+      )
     RETURNING __RET__
 """.replace("__RET__", _RUN_RETURNING_COLS)
+
+_RENEW_EXECUTION_LEASE_SQL = """
+    UPDATE sync_runs
+    SET
+        recovery_lease_expires_at = NOW() + (%s || ' seconds')::interval,
+        updated_at = NOW()
+    WHERE id = %s
+      AND status IN ('running', 'recovering')
+      AND recovery_claim_id = %s::uuid
+      AND (recovery_lease_expires_at IS NULL OR recovery_lease_expires_at >= NOW())
+    RETURNING id
+"""
 
 _UPDATE_COUNTERS_SQL = """
     UPDATE sync_runs
@@ -172,7 +191,13 @@ _UPDATE_COUNTERS_SQL = """
         updated_at = NOW()
     WHERE id = %s
       AND status IN ('running', 'recovering')
-      AND (%s::uuid IS NULL OR recovery_claim_id = %s::uuid)
+      AND (
+          %s::uuid IS NULL
+          OR (
+              recovery_claim_id = %s::uuid
+              AND (recovery_lease_expires_at IS NULL OR recovery_lease_expires_at >= NOW())
+          )
+      )
     RETURNING __RET__
 """.replace("__RET__", _RUN_RETURNING_COLS)
 
@@ -208,7 +233,13 @@ _MARK_RETRYING_SQL = """
         updated_at = NOW()
     WHERE id = %s
       AND status IN ('running', 'retrying', 'recovering')
-      AND (%s::uuid IS NULL OR recovery_claim_id = %s::uuid)
+      AND (
+          %s::uuid IS NULL
+          OR (
+              recovery_claim_id = %s::uuid
+              AND (recovery_lease_expires_at IS NULL OR recovery_lease_expires_at >= NOW())
+          )
+      )
     RETURNING __RET__
 """.replace("__RET__", _RUN_RETURNING_COLS)
 
@@ -243,7 +274,13 @@ _MARK_INTERVENTION_SQL = """
         updated_at = NOW()
     WHERE id = %s
       AND status IN ('pending', 'running', 'retrying', 'recovering', 'intervention_required')
-      AND (%s::uuid IS NULL OR recovery_claim_id = %s::uuid)
+      AND (
+          %s::uuid IS NULL
+          OR (
+              recovery_claim_id = %s::uuid
+              AND (recovery_lease_expires_at IS NULL OR recovery_lease_expires_at >= NOW())
+          )
+      )
     RETURNING __RET__
 """.replace("__RET__", _RUN_RETURNING_COLS)
 
@@ -283,7 +320,13 @@ _FINALIZE_RUN_SQL = """
         updated_at = NOW()
     WHERE id = %s
       AND status IN ('pending', 'running', 'retrying', 'recovering', 'intervention_required')
-      AND (%s::uuid IS NULL OR recovery_claim_id = %s::uuid)
+      AND (
+          %s::uuid IS NULL
+          OR (
+              recovery_claim_id = %s::uuid
+              AND (recovery_lease_expires_at IS NULL OR recovery_lease_expires_at >= NOW())
+          )
+      )
     RETURNING __RET__
 """.replace("__RET__", _RUN_RETURNING_COLS)
 
@@ -337,6 +380,16 @@ _LIST_RECOVERABLE_SQL = """
     FROM sync_runs
     WHERE status IN ('pending', 'running', 'retrying', 'recovering')
       AND (recovery_lease_expires_at IS NULL OR recovery_lease_expires_at < NOW())
+      AND NOT (
+          status = 'pending'
+          AND owner_instance_id IS NOT NULL
+          AND EXISTS (
+              SELECT 1 FROM worker_instances wi
+              WHERE wi.instance_id = sync_runs.owner_instance_id
+                AND wi.status = 'active'
+                AND wi.lease_expires_at >= NOW()
+          )
+      )
     ORDER BY created_at ASC, id ASC
     LIMIT %s
 """
@@ -347,6 +400,7 @@ _CLAIM_RECOVERY_SQL = """
         status = 'recovering',
         recovery_claim_id = %s::uuid,
         recovery_lease_expires_at = NOW() + (%s || ' seconds')::interval,
+        owner_instance_id = COALESCE(%s::uuid, owner_instance_id),
         recovery_count = recovery_count + 1,
         last_resumed_at = NOW(),
         next_retry_at = NULL,
@@ -381,6 +435,7 @@ _UPDATE_RESUMED_STATE_SQL = """
         updated_at = NOW()
     WHERE id = %s
       AND recovery_claim_id = %s::uuid
+      AND (recovery_lease_expires_at IS NULL OR recovery_lease_expires_at >= NOW())
     RETURNING __RET__
 """.replace("__RET__", _RUN_RETURNING_COLS)
 
@@ -540,6 +595,7 @@ class SyncRunRepository(BaseRepository):
         scheduled_for: datetime | None = None,
         dispatch_delay_ms: int | None = None,
         max_concurrent_executions: int | None = None,
+        owner_instance_id: str | None = None,
         run_id: str | None = None,
         conn: Any | None = None,
     ) -> SyncRunResponse:
@@ -569,6 +625,7 @@ class SyncRunRepository(BaseRepository):
             scheduled_job_id,
             scheduled_for,
             dispatch_delay_ms,
+            owner_instance_id,
         )
 
         async def _run(active_conn: Any) -> SyncRunResponse:
@@ -792,7 +849,7 @@ class SyncRunRepository(BaseRepository):
         params = (
             claim_id,
             claim_id,
-            max(10, lease_seconds),
+            max(1, lease_seconds),
             run_id,
             expected_claim_id,
             expected_claim_id,
@@ -802,7 +859,37 @@ class SyncRunRepository(BaseRepository):
             try:
                 cur = await active_conn.execute(_MARK_RUNNING_SQL, params)
                 row = await cur.fetchone()
+                if row is None and expected_claim_id is not None:
+                    raise DatabaseConflictError(
+                        "Run execution lease expired or was superseded by another worker.",
+                        error_code="STALE_RECOVERY_CLAIM",
+                    )
                 return _row_to_run(row) if row is not None else None
+            except DatabaseError:
+                raise
+            except Exception as exc:
+                raise translate_db_error(exc) from exc
+
+        if conn is not None:
+            return await _run(conn)
+        async with self.transaction() as tx_conn:
+            return await _run(tx_conn)
+
+    async def renew_execution_lease(
+        self,
+        run_id: str,
+        *,
+        claim_id: str,
+        lease_seconds: int = 120,
+        conn: Any | None = None,
+    ) -> bool:
+        """Extend an active execution lease only if owned and unexpired."""
+        params = (max(1, lease_seconds), run_id, claim_id)
+
+        async def _run(active_conn: Any) -> bool:
+            try:
+                cur = await active_conn.execute(_RENEW_EXECUTION_LEASE_SQL, params)
+                return (await cur.fetchone()) is not None
             except DatabaseError:
                 raise
             except Exception as exc:
@@ -833,7 +920,7 @@ class SyncRunRepository(BaseRepository):
             counters.rowsFailed,
             counters.batchesCompleted,
             *_timing_params(metrics_patch),
-            max(10, lease_seconds),
+            max(1, lease_seconds),
             run_id,
             expected_claim_id,
             expected_claim_id,
@@ -1056,13 +1143,60 @@ class SyncRunRepository(BaseRepository):
         claim_id: str,
         lease_seconds: int = 120,
         allow_from_statuses: tuple[str, ...] = ("pending", "running", "retrying", "recovering"),
+        max_concurrent_executions: int | None = None,
+        owner_instance_id: str | None = None,
         conn: Any | None = None,
     ) -> SyncRunResponse | None:
-        """Atomically claim a run with a bounded lease so stale/duplicate workers cannot race."""
-        params = (claim_id, max(10, lease_seconds), run_id, list(allow_from_statuses))
+        """Atomically claim a run with lease fencing and global concurrency admission control."""
+        params = (
+            claim_id,
+            max(1, lease_seconds),
+            owner_instance_id,
+            run_id,
+            list(allow_from_statuses),
+        )
 
         async def _run(active_conn: Any) -> SyncRunResponse | None:
             try:
+                if max_concurrent_executions is not None:
+                    await active_conn.execute(
+                        "SELECT pg_advisory_xact_lock(%s)",
+                        (GLOBAL_ADMISSION_LOCK_KEY,),
+                    )
+                    cur_active = await active_conn.execute(
+                        """
+                        SELECT COUNT(*) FROM sync_runs
+                        WHERE status IN ('pending', 'running', 'retrying', 'recovering')
+                          AND id <> %s
+                        """,
+                        (run_id,),
+                    )
+                    row_active = await cur_active.fetchone()
+                    active_count = int(row_active[0]) if row_active and row_active[0] else 0
+
+                    reserved_claims = 0
+                    cur_has_sched = await active_conn.execute(
+                        "SELECT to_regclass('scheduled_execution_jobs')"
+                    )
+                    has_sched = await cur_has_sched.fetchone()
+                    if has_sched is not None and has_sched[0] is not None:
+                        cur_res = await active_conn.execute(
+                            """
+                            SELECT COUNT(*) FROM scheduled_execution_jobs
+                            WHERE job_status = 'claimed'
+                              AND (claim_expires_at IS NULL OR claim_expires_at >= NOW())
+                            """
+                        )
+                        row_res = await cur_res.fetchone()
+                        reserved_claims = int(row_res[0]) if row_res and row_res[0] else 0
+
+                    if active_count + reserved_claims >= max_concurrent_executions:
+                        raise DatabaseConflictError(
+                            f"Global execution concurrency limit ({max_concurrent_executions}) "
+                            "prevents claiming additional recovery execution.",
+                            error_code="GLOBAL_CONCURRENCY_LIMIT_REACHED",
+                        )
+
                 cur = await active_conn.execute(_CLAIM_RECOVERY_SQL, params)
                 row = await cur.fetchone()
                 return _row_to_run(row) if row is not None else None
@@ -1075,6 +1209,95 @@ class SyncRunRepository(BaseRepository):
             return await _run(conn)
         async with self.transaction() as tx_conn:
             return await _run(tx_conn)
+
+    async def register_worker_instance(
+        self,
+        instance_id: str,
+        *,
+        host_label: str = "",
+        lease_seconds: int = 60,
+        conn: Any | None = None,
+    ) -> None:
+        """Register or refresh an active backend execution worker instance."""
+        sql_stmt = """
+            INSERT INTO worker_instances (
+                instance_id, host_label, status, started_at, last_heartbeat_at, lease_expires_at
+            )
+            VALUES (%s::uuid, %s, 'active', NOW(), NOW(), NOW() + (%s || ' seconds')::interval)
+            ON CONFLICT (instance_id) DO UPDATE SET
+                host_label = EXCLUDED.host_label,
+                status = 'active',
+                last_heartbeat_at = NOW(),
+                lease_expires_at = EXCLUDED.lease_expires_at
+        """
+
+        async def _run(active_conn: Any) -> None:
+            try:
+                await active_conn.execute(
+                    sql_stmt, (instance_id, host_label[:255], max(1, lease_seconds))
+                )
+            except Exception as exc:
+                raise translate_db_error(exc) from exc
+
+        if conn is not None:
+            await _run(conn)
+            return
+        async with self.transaction() as tx_conn:
+            await _run(tx_conn)
+
+    async def heartbeat_worker_instance(
+        self,
+        instance_id: str,
+        *,
+        lease_seconds: int = 60,
+        conn: Any | None = None,
+    ) -> None:
+        """Renew the heartbeat lease for a live backend worker instance."""
+        sql_stmt = """
+            UPDATE worker_instances
+            SET
+                status = 'active',
+                last_heartbeat_at = NOW(),
+                lease_expires_at = NOW() + (%s || ' seconds')::interval
+            WHERE instance_id = %s::uuid
+        """
+
+        async def _run(active_conn: Any) -> None:
+            try:
+                await active_conn.execute(sql_stmt, (max(1, lease_seconds), instance_id))
+            except Exception as exc:
+                raise translate_db_error(exc) from exc
+
+        if conn is not None:
+            await _run(conn)
+            return
+        async with self.transaction() as tx_conn:
+            await _run(tx_conn)
+
+    async def stop_worker_instance(
+        self,
+        instance_id: str,
+        *,
+        conn: Any | None = None,
+    ) -> None:
+        """Mark a cleanly shutting-down backend worker instance as stopped."""
+        sql_stmt = """
+            UPDATE worker_instances
+            SET status = 'stopped', lease_expires_at = NOW()
+            WHERE instance_id = %s::uuid
+        """
+
+        async def _run(active_conn: Any) -> None:
+            try:
+                await active_conn.execute(sql_stmt, (instance_id,))
+            except Exception as exc:
+                raise translate_db_error(exc) from exc
+
+        if conn is not None:
+            await _run(conn)
+            return
+        async with self.transaction() as tx_conn:
+            await _run(tx_conn)
 
     async def update_resumed_state(
         self,
@@ -1102,7 +1325,7 @@ class SyncRunRepository(BaseRepository):
             counters.batchesCompleted,
             patch_json,
             patch_json,
-            max(10, lease_seconds),
+            max(1, lease_seconds),
             run_id,
             claim_id,
         )

@@ -89,6 +89,7 @@ class Settings(BaseSettings):
     execution_log_max_context_bytes: int = Field(default=4096, ge=256, le=16384)
     execution_log_max_message_chars: int = Field(default=500, ge=100, le=1000)
     execution_log_cleanup_batch_limit: int = Field(default=5000, ge=100, le=50000)
+    execution_auto_recovery_on_startup: bool = True
 
     # Task 11 pipeline scheduling & background execution settings
     scheduler_enabled: bool = True

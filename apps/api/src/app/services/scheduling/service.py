@@ -96,6 +96,7 @@ class PipelineSchedulerService:
         max_interval_seconds: int = 31_536_000,
         max_catchup_occurrences: int = 1,
         shutdown_timeout_seconds: float = 10.0,
+        instance_id: str | None = None,
         clock: Callable[[], datetime] | None = None,
     ) -> None:
         self._schedule_repo = schedule_repo
@@ -118,7 +119,7 @@ class PipelineSchedulerService:
         self._max_catchup_occurrences = max_catchup_occurrences
         self._shutdown_timeout_seconds = shutdown_timeout_seconds
         self._clock = clock or (lambda: datetime.now(UTC))
-        self._instance_id = str(uuid.uuid4())
+        self._instance_id = instance_id or str(uuid.uuid4())
 
         self._worker_task: asyncio.Task[None] | None = None
         self._stop_event = asyncio.Event()
@@ -748,6 +749,10 @@ class PipelineSchedulerService:
                         instance_id=self._instance_id,
                         lease_seconds=self._heartbeat_ttl_seconds(),
                     )
+                    await self._sync_run_repo.heartbeat_worker_instance(
+                        self._instance_id,
+                        lease_seconds=self._heartbeat_ttl_seconds(),
+                    )
                 except Exception as hb_exc:
                     logger.debug("Scheduler heartbeat skipped: %s", type(hb_exc).__name__)
                 return summary
@@ -964,6 +969,7 @@ class PipelineSchedulerService:
                     idempotency_mode=prepared.idempotency.strategy,
                     expected_schedule_version=job.scheduleVersion,
                     max_concurrent_executions=self._max_concurrent_executions,
+                    owner_instance_id=self._instance_id,
                 )
             except DatabaseConflictError as exc:
                 if exc.error_code == "PIPELINE_RUN_ALREADY_ACTIVE":

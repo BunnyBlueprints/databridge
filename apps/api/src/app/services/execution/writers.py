@@ -301,11 +301,6 @@ class PostgresDestinationWriter:
         try:
             async with asyncio.timeout(ctx.timeout_seconds):
                 conn = await self._connect_fn(**connect_kwargs)
-            if not ctx.commit_per_batch:
-                async with conn.transaction():
-                    yield _PostgresWriteSession(conn, ctx)
-            else:
-                yield _PostgresWriteSession(conn, ctx)
         except SyncExecutionError:
             raise
         except Exception as exc:
@@ -315,6 +310,30 @@ class PostgresDestinationWriter:
                 message=safe_msg,
                 phase="write",
             ) from exc
+
+        try:
+            if not ctx.commit_per_batch:
+                body_failed = False
+                try:
+                    async with conn.transaction():
+                        try:
+                            yield _PostgresWriteSession(conn, ctx)
+                        except BaseException:
+                            body_failed = True
+                            raise
+                except SyncExecutionError:
+                    raise
+                except Exception as exc:
+                    if body_failed:
+                        raise
+                    error_code, safe_msg = _classify_pg_write_error(exc)
+                    raise SyncExecutionError(
+                        error_code=error_code,
+                        message=safe_msg,
+                        phase="write",
+                    ) from exc
+            else:
+                yield _PostgresWriteSession(conn, ctx)
         finally:
             if conn is not None:
                 try:

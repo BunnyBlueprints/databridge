@@ -52,6 +52,7 @@ export function PipelineSchedulePanel({
 
   const [isEditing, setIsEditing] = useState<boolean>(false)
   const [isSaving, setIsSaving] = useState<boolean>(false)
+  const [confirmRemoveOpen, setConfirmRemoveOpen] = useState<boolean>(false)
   const [actionBusy, setActionBusy] = useState<boolean>(false)
   const [submitError, setSubmitError] = useState<string | null>(null)
   const [actionError, setActionError] = useState<string | null>(null)
@@ -172,6 +173,7 @@ export function PipelineSchedulePanel({
     setActionError(null)
     try {
       await deletePipelineSchedule(pipeline.id)
+      setConfirmRemoveOpen(false)
       setSchedule(null)
       setNotConfigured(true)
       setIsEditing(false)
@@ -258,16 +260,41 @@ export function PipelineSchedulePanel({
                 <Power className="h-3.5 w-3.5" aria-hidden="true" />
                 <span>{schedule.isEnabled ? 'Disable' : 'Enable'}</span>
               </Button>
-              <Button
-                variant="secondary"
-                size="sm"
-                disabled={actionBusy}
-                onClick={() => void handleDelete()}
-                className="border-rose-300 text-rose-700 hover:bg-rose-50 dark:border-rose-800 dark:bg-zinc-900 dark:text-rose-400"
-              >
-                <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-                <span>Remove</span>
-              </Button>
+              {confirmRemoveOpen ? (
+                <div className="inline-flex items-center gap-1.5 rounded border border-rose-200 bg-rose-50 px-2 py-0.5 dark:border-rose-900/60 dark:bg-rose-950/30">
+                  <span className="text-[11px] font-medium text-rose-800 dark:text-rose-200">
+                    Remove schedule?
+                  </span>
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    disabled={actionBusy}
+                    onClick={() => void handleDelete()}
+                    className="border-rose-400 bg-rose-600 text-white hover:bg-rose-700"
+                  >
+                    <span>Confirm Remove</span>
+                  </Button>
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    disabled={actionBusy}
+                    onClick={() => setConfirmRemoveOpen(false)}
+                  >
+                    <span>Cancel</span>
+                  </Button>
+                </div>
+              ) : (
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  disabled={actionBusy}
+                  onClick={() => setConfirmRemoveOpen(true)}
+                  className="border-rose-300 text-rose-700 hover:bg-rose-50 dark:border-rose-800 dark:bg-zinc-900 dark:text-rose-400"
+                >
+                  <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>Remove</span>
+                </Button>
+              )}
             </>
           )}
         </div>

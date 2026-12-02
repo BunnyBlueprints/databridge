@@ -211,6 +211,9 @@ class SyncExecutionService:
         log_max_context_bytes: int = 4096,
         log_max_message_chars: int = 500,
         max_concurrent_executions: int | None = None,
+        instance_id: str | None = None,
+        active_lease_seconds: int = _ACTIVE_LEASE_SECONDS,
+        lease_renewal_interval_seconds: float = 30.0,
     ) -> None:
         self._pipeline_repo = pipeline_repo
         self._connection_repo = connection_repo
@@ -229,6 +232,9 @@ class SyncExecutionService:
         self._log_max_context_bytes = log_max_context_bytes
         self._log_max_message_chars = log_max_message_chars
         self._max_concurrent_executions = max_concurrent_executions
+        self._instance_id = instance_id or str(uuid.uuid4())
+        self._active_lease_seconds = max(2, active_lease_seconds)
+        self._lease_renewal_interval_seconds = max(0.2, lease_renewal_interval_seconds)
         self._active_cancel_events: dict[str, asyncio.Event] = {}
         self._active_tasks: dict[str, asyncio.Task[None]] = {}
 
@@ -257,11 +263,22 @@ class SyncExecutionService:
         resumed_tasks: list[asyncio.Task[None]] = []
         for run_id in candidate_ids:
             claim_id = str(uuid.uuid4())
-            claimed = await self._sync_run_repo.claim_run_for_recovery(
-                run_id,
-                claim_id=claim_id,
-                lease_seconds=_ACTIVE_LEASE_SECONDS,
-            )
+            try:
+                claimed = await self._sync_run_repo.claim_run_for_recovery(
+                    run_id,
+                    claim_id=claim_id,
+                    lease_seconds=self._active_lease_seconds,
+                    max_concurrent_executions=self._max_concurrent_executions,
+                    owner_instance_id=self._instance_id,
+                )
+            except DatabaseConflictError as exc:
+                if getattr(exc, "error_code", "") == "GLOBAL_CONCURRENCY_LIMIT_REACHED":
+                    logger.info(
+                        "Startup recovery deferred run_id=%s: global concurrency limit saturated.",
+                        run_id,
+                    )
+                    continue
+                raise
             if claimed is None:
                 continue
 
@@ -801,7 +818,7 @@ class SyncExecutionService:
         claimed = await self._sync_run_repo.claim_run_for_recovery(
             canonical_id,
             claim_id=claim_id,
-            lease_seconds=_ACTIVE_LEASE_SECONDS,
+            lease_seconds=self._active_lease_seconds,
             allow_from_statuses=(
                 "intervention_required",
                 "failed",
@@ -810,6 +827,8 @@ class SyncExecutionService:
                 "running",
                 "recovering",
             ),
+            max_concurrent_executions=self._max_concurrent_executions,
+            owner_instance_id=self._instance_id,
         )
         if claimed is None:
             raise ConnectionApiError(
@@ -1087,6 +1106,7 @@ class SyncExecutionService:
             max_retries=pipeline.syncConfig.maxRetries,
             idempotency_mode=prepared.idempotency.strategy,
             max_concurrent_executions=self._max_concurrent_executions,
+            owner_instance_id=self._instance_id,
         )
         return await self.launch_persisted_run(
             created,
@@ -1475,6 +1495,30 @@ class SyncExecutionService:
         # Assign worker claim/lease ID cleanly for both fresh runs and recovered runs
         active_claim_id = worker_claim_id or str(uuid.uuid4())
         expected_claim_id = worker_claim_id  # Non-None for resumed recovery runs
+        lease_lost_event = asyncio.Event()
+        stop_lease_renewal = asyncio.Event()
+        lease_renewal_task: asyncio.Task[None] | None = None
+
+        async def _lease_renewal_loop() -> None:
+            while not stop_lease_renewal.is_set():
+                try:
+                    await asyncio.wait_for(
+                        stop_lease_renewal.wait(),
+                        timeout=self._lease_renewal_interval_seconds,
+                    )
+                    return
+                except TimeoutError:
+                    try:
+                        still_owned = await self._sync_run_repo.renew_execution_lease(
+                            run_id,
+                            claim_id=active_claim_id,
+                            lease_seconds=self._active_lease_seconds,
+                        )
+                    except Exception:
+                        still_owned = False
+                    if not still_owned:
+                        lease_lost_event.set()
+                        return
 
         extract_ms_accum = float(initial_run.extractDurationMs or 0) if initial_run else 0.0
         transform_ms_accum = float(initial_run.transformDurationMs or 0) if initial_run else 0.0
@@ -1618,7 +1662,7 @@ class SyncExecutionService:
                         run_id,
                         claim_id=active_claim_id,
                         expected_claim_id=expected_claim_id,
-                        lease_seconds=_ACTIVE_LEASE_SECONDS,
+                        lease_seconds=self._active_lease_seconds,
                     )
                 except DatabaseConflictError as conf_exc:
                     if getattr(conf_exc, "error_code", "") == "STALE_RECOVERY_CLAIM":
@@ -1628,6 +1672,11 @@ class SyncExecutionService:
                     # Cancelled before execution or claim lost cleanly
                     return
                 expected_claim_id = active_claim_id
+                if lease_renewal_task is None:
+                    lease_renewal_task = asyncio.create_task(
+                        _lease_renewal_loop(),
+                        name=f"sync-lease-{run_id}",
+                    )
 
                 if retry_attempt == 0 and initial_recovery is None:
                     await recorder.record(
@@ -1798,6 +1847,7 @@ class SyncExecutionService:
                                             "attempt": retry_attempt,
                                             "commitPerBatch": commit_per_batch,
                                         },
+                                        expected_claim_id=expected_claim_id,
                                     )
                                     if current_cp is not None:
                                         existing_by_seq[seq_no] = current_cp
@@ -1829,8 +1879,19 @@ class SyncExecutionService:
                                                 else {}
                                             ),
                                         },
+                                        expected_claim_id=expected_claim_id,
                                     )
                                     existing_by_seq[seq_no] = current_cp
+
+                            if lease_lost_event.is_set() or not (
+                                await self._sync_run_repo.renew_execution_lease(
+                                    run_id,
+                                    claim_id=active_claim_id,
+                                    lease_seconds=self._active_lease_seconds,
+                                )
+                            ):
+                                lease_lost_event.set()
+                                raise _StaleWorkerLeaseSignal()
 
                             phase = "write"
                             wr_start = time.monotonic()
@@ -1863,6 +1924,7 @@ class SyncExecutionService:
                                         rows_inserted=write_res.inserted,
                                         rows_updated=write_res.updated,
                                         rows_skipped=write_res.skipped,
+                                        expected_claim_id=expected_claim_id,
                                     )
                                     if committed_cp is not None:
                                         existing_by_seq[seq_no] = committed_cp
@@ -1902,7 +1964,7 @@ class SyncExecutionService:
                                     run_id,
                                     _current_counters(),
                                     expected_claim_id=expected_claim_id,
-                                    lease_seconds=_ACTIVE_LEASE_SECONDS,
+                                    lease_seconds=self._active_lease_seconds,
                                     metrics_patch=_current_metrics_patch(),
                                 )
                             else:
@@ -1934,6 +1996,18 @@ class SyncExecutionService:
                         # Record elapsed extract wait after final iterator exhaustion
                         extract_ms_accum += max(0.0, (time.monotonic() - extract_wait_start) * 1000)
 
+                        # Confirm single-TX lease ownership before committing destination TX
+                        if not commit_per_batch and deferred_tx_cps:
+                            if lease_lost_event.is_set() or not (
+                                await self._sync_run_repo.renew_execution_lease(
+                                    run_id,
+                                    claim_id=active_claim_id,
+                                    lease_seconds=self._active_lease_seconds,
+                                )
+                            ):
+                                lease_lost_event.set()
+                                raise _StaleWorkerLeaseSignal()
+
                     # Session context exited cleanly -> single-TX PG destination committed
                     if not commit_per_batch and deferred_tx_cps:
                         for (
@@ -1952,6 +2026,7 @@ class SyncExecutionService:
                                     rows_updated=d_upd,
                                     rows_skipped=d_skip,
                                     recovery_metadata={"singleTransactionCommitted": True},
+                                    expected_claim_id=expected_claim_id,
                                 )
                                 if committed_cp is not None:
                                     existing_by_seq[d_cp.sequenceNo] = committed_cp
@@ -2141,7 +2216,7 @@ class SyncExecutionService:
                             ),
                             counters=_current_counters(),
                             expected_claim_id=expected_claim_id,
-                            lease_seconds=_ACTIVE_LEASE_SECONDS,
+                            lease_seconds=self._active_lease_seconds,
                             metrics_patch=_current_metrics_patch(),
                         )
                         logger.info(
@@ -2450,6 +2525,14 @@ class SyncExecutionService:
             except Exception as fin_exc:
                 logger.debug("Cancelled run finalize failed: %s", type(fin_exc).__name__)
         except Exception as exc:
+            if isinstance(exc, DatabaseConflictError) and (
+                getattr(exc, "error_code", "") == "STALE_RECOVERY_CLAIM"
+            ):
+                logger.warning(
+                    "Abandoning stale worker execution for run_id=%s (superseded lease).",
+                    run_id,
+                )
+                return
             duration_ms = max(0, int((time.monotonic() - started_monotonic) * 1000))
             safe_msg = sanitize_error_message(
                 str(exc),
@@ -2487,6 +2570,10 @@ class SyncExecutionService:
                 metrics_patch=_current_metrics_patch(),
             )
         finally:
+            stop_lease_renewal.set()
+            if lease_renewal_task is not None:
+                lease_renewal_task.cancel()
+                await asyncio.gather(lease_renewal_task, return_exceptions=True)
             await recorder.flush()
             src_creds = None
             dst_creds = None

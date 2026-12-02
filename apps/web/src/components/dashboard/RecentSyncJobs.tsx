@@ -1,19 +1,16 @@
 import { useMemo, useState } from 'react'
-import { useNavigate } from 'react-router-dom'
+import { Link, useNavigate } from 'react-router-dom'
 import {
-  ArrowDown,
   ArrowRight,
-  ArrowUp,
   ArrowUpDown,
-  Info,
-  RotateCcw,
   Search,
   X,
 } from 'lucide-react'
-import type { SyncJob, SyncJobStatus } from '../../types/dashboard'
+import type { ConnectorType } from '../../types/dashboard'
+import type { SyncRunRecord } from '../../types/run'
+import { formatPipelineTimestamp } from '../pipelines/pipelineHelpers'
+import { formatRunDuration, getRunStatusDisplay } from '../pipelines/runHelpers'
 import { Badge } from '../ui/Badge'
-import type { BadgeTone } from '../ui/Badge'
-import { Button } from '../ui/Button'
 import {
   Card,
   CardDescription,
@@ -23,383 +20,293 @@ import {
 import { ConnectorIcon } from '../ui/ConnectorIcon'
 
 interface RecentSyncJobsProps {
-  jobs: SyncJob[]
+  runs: SyncRunRecord[]
+  isLoading?: boolean
 }
 
-type StatusFilter = 'All' | SyncJobStatus
-type SortField = 'name' | 'records' | 'duration' | 'lastRun'
+type StatusFilter = 'All' | 'Completed' | 'Failed' | 'Active' | 'Intervention'
+type SortField = 'pipeline' | 'committed' | 'duration' | 'created'
 type SortDirection = 'asc' | 'desc'
 
 const STATUS_FILTERS: StatusFilter[] = [
   'All',
-  'Success',
+  'Completed',
+  'Active',
   'Failed',
-  'Running',
-  'Pending',
+  'Intervention',
 ]
 
-function getStatusBadgeProps(status: SyncJobStatus): {
-  tone: BadgeTone
-  dot: boolean
-  pulseDot?: boolean
-} {
-  switch (status) {
-    case 'Success':
-      return { tone: 'emerald', dot: true }
-    case 'Failed':
-      return { tone: 'rose', dot: true }
-    case 'Running':
-      return { tone: 'amber', dot: true, pulseDot: true }
-    case 'Pending':
-      return { tone: 'zinc', dot: true }
-  }
-}
-
-function formatDuration(seconds: number | null): string {
-  if (seconds === null) return '—'
-  if (seconds < 60) return `${seconds}s`
-  const mins = Math.floor(seconds / 60)
-  const rem = seconds % 60
-  return `${mins}m ${rem}s`
-}
-
-export function RecentSyncJobs({ jobs }: RecentSyncJobsProps) {
+export function RecentSyncJobs({
+  runs,
+  isLoading = false,
+}: RecentSyncJobsProps) {
   const navigate = useNavigate()
   const [searchQuery, setSearchQuery] = useState('')
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('All')
-  const [sortField, setSortField] = useState<SortField>('lastRun')
+  const [sortField, setSortField] = useState<SortField>('created')
   const [sortDirection, setSortDirection] = useState<SortDirection>('desc')
-  const [mockRetriedIds, setMockRetriedIds] = useState<Record<string, boolean>>(
-    {},
-  )
-  const [retryNoticeJob, setRetryNoticeJob] = useState<SyncJob | null>(null)
 
-  const filteredAndSortedJobs = useMemo(() => {
+  const filteredAndSorted = useMemo(() => {
     const q = searchQuery.trim().toLowerCase()
-
-    const filtered = jobs.filter((job) => {
-      if (statusFilter !== 'All' && job.status !== statusFilter) {
+    const filtered = runs.filter((run) => {
+      if (statusFilter === 'Completed' && run.status !== 'completed') return false
+      if (
+        statusFilter === 'Active' &&
+        !['pending', 'running', 'retrying', 'recovering'].includes(run.status)
+      ) {
+        return false
+      }
+      if (
+        statusFilter === 'Failed' &&
+        !['failed', 'cancelled'].includes(run.status)
+      ) {
+        return false
+      }
+      if (
+        statusFilter === 'Intervention' &&
+        run.status !== 'intervention_required'
+      ) {
         return false
       }
       if (!q) return true
       return (
-        job.name.toLowerCase().includes(q) ||
-        job.sourceName.toLowerCase().includes(q) ||
-        job.destinationName.toLowerCase().includes(q) ||
-        job.sourceType.toLowerCase().includes(q) ||
-        job.destinationType.toLowerCase().includes(q)
+        (run.pipelineName ?? '').toLowerCase().includes(q) ||
+        run.sourceObjectKey.toLowerCase().includes(q) ||
+        run.destinationObjectKey.toLowerCase().includes(q) ||
+        (run.sourceConnectorType ?? '').toLowerCase().includes(q) ||
+        (run.destinationConnectorType ?? '').toLowerCase().includes(q)
       )
     })
 
-    const sorted = [...filtered].sort((a, b) => {
+    return [...filtered].sort((a, b) => {
       let cmp = 0
       switch (sortField) {
-        case 'name':
-          cmp = a.name.localeCompare(b.name)
+        case 'pipeline':
+          cmp = (a.pipelineName ?? '').localeCompare(b.pipelineName ?? '')
           break
-        case 'records':
-          cmp = a.recordsProcessed - b.recordsProcessed
+        case 'committed':
+          cmp =
+            a.counters.rowsInserted +
+            a.counters.rowsUpdated -
+            (b.counters.rowsInserted + b.counters.rowsUpdated)
           break
         case 'duration':
-          cmp = (a.durationSeconds ?? -1) - (b.durationSeconds ?? -1)
+          cmp = (a.durationMs ?? -1) - (b.durationMs ?? -1)
           break
-        case 'lastRun':
-          cmp = a.lastRunTimestamp - b.lastRunTimestamp
+        case 'created':
+          cmp = Date.parse(a.createdAt) - Date.parse(b.createdAt)
           break
       }
       return sortDirection === 'asc' ? cmp : -cmp
     })
-
-    return sorted
-  }, [jobs, searchQuery, statusFilter, sortField, sortDirection])
+  }, [runs, searchQuery, statusFilter, sortField, sortDirection])
 
   const handleSort = (field: SortField) => {
     if (sortField === field) {
       setSortDirection((prev) => (prev === 'asc' ? 'desc' : 'asc'))
     } else {
       setSortField(field)
-      setSortDirection(field === 'name' ? 'asc' : 'desc')
+      setSortDirection('desc')
     }
-  }
-
-  const renderSortIcon = (field: SortField) => {
-    if (sortField !== field) {
-      return <ArrowUpDown className="h-3 w-3 text-zinc-400" aria-hidden="true" />
-    }
-    return sortDirection === 'asc' ? (
-      <ArrowUp className="h-3 w-3 text-zinc-800" aria-hidden="true" />
-    ) : (
-      <ArrowDown className="h-3 w-3 text-zinc-800" aria-hidden="true" />
-    )
-  }
-
-  const handleMockRetry = (job: SyncJob) => {
-    setMockRetriedIds((prev) => ({ ...prev, [job.id]: true }))
-    setRetryNoticeJob(job)
-  }
-
-  const clearFilters = () => {
-    setSearchQuery('')
-    setStatusFilter('All')
   }
 
   return (
-    <Card>
-      <CardHeader className="gap-3">
+    <Card className="flex h-full flex-col dark:border-zinc-800 dark:bg-zinc-900">
+      <CardHeader className="flex-col items-stretch gap-3 sm:flex-row sm:items-center sm:justify-between">
         <div>
-          <CardTitle>Recent Sync Jobs</CardTitle>
+          <CardTitle>Recent Sync Runs</CardTitle>
           <CardDescription>
-            Latest pipeline executions across workspace connectors
+            Latest manual and scheduled pipeline executions
           </CardDescription>
         </div>
 
-        <div className="flex w-full flex-col gap-2 sm:w-auto sm:flex-row sm:items-center">
-          {/* Search input */}
-          <div className="relative w-full sm:w-56">
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="relative flex-1 sm:w-56 sm:flex-initial">
             <Search
               className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-zinc-400"
               aria-hidden="true"
             />
             <input
-              type="search"
+              type="text"
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="Search jobs or connectors…"
-              aria-label="Search sync jobs"
-              className="h-8 w-full rounded-md border border-zinc-200 bg-white pr-2.5 pl-8 text-xs text-zinc-900 placeholder:text-zinc-400 focus:border-emerald-600 focus:ring-1 focus:ring-emerald-600 focus:outline-none"
+              placeholder="Filter runs…"
+              aria-label="Filter recent sync runs"
+              className="h-8 w-full rounded-md border border-zinc-200 bg-zinc-50 pr-7 pl-8 text-xs text-zinc-900 placeholder:text-zinc-400 focus:border-emerald-500 focus:bg-white focus:ring-2 focus:ring-emerald-600/20 focus:outline-none dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-100"
             />
+            {searchQuery && (
+              <button
+                type="button"
+                onClick={() => setSearchQuery('')}
+                aria-label="Clear filter"
+                className="absolute top-1/2 right-1.5 -translate-y-1/2 cursor-pointer rounded p-0.5 text-zinc-400 hover:bg-zinc-200/70 hover:text-zinc-700"
+              >
+                <X className="h-3 w-3" aria-hidden="true" />
+              </button>
+            )}
           </div>
 
-          {/* Status filter */}
-          <div
-            className="flex flex-wrap items-center gap-1 rounded-md border border-zinc-200 bg-zinc-50 p-0.5"
-            role="group"
-            aria-label="Filter sync jobs by status"
+          <Link
+            to="/runs"
+            className="text-xs font-medium text-emerald-700 hover:underline dark:text-emerald-400"
           >
-            {STATUS_FILTERS.map((status) => {
-              const active = statusFilter === status
-              return (
-                <button
-                  key={status}
-                  type="button"
-                  onClick={() => setStatusFilter(status)}
-                  aria-pressed={active}
-                  className={`cursor-pointer rounded px-2 py-1 text-xs font-medium transition-colors focus-visible:ring-2 focus-visible:ring-emerald-600 focus-visible:outline-none ${
-                    active
-                      ? 'bg-white text-zinc-900 shadow-[0_1px_2px_rgba(15,23,42,0.06)]'
-                      : 'text-zinc-500 hover:text-zinc-900'
-                  }`}
-                >
-                  {status}
-                </button>
-              )
-            })}
-          </div>
+            All runs →
+          </Link>
         </div>
       </CardHeader>
 
-      {/* Isolated mock retry explanation banner */}
-      {retryNoticeJob && (
-        <div
-          role="status"
-          className="flex items-start justify-between gap-3 border-b border-amber-200/80 bg-amber-50/70 px-5 py-2.5 text-xs text-amber-900"
-        >
-          <div className="flex items-start gap-2">
-            <Info
-              className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-700"
-              aria-hidden="true"
-            />
-            <span>
-              <strong>Prototype action:</strong> Retry for{' '}
-              <code className="rounded bg-amber-100/80 px-1 py-0.5 font-mono text-[11px]">
-                {retryNoticeJob.name}
-              </code>{' '}
-              is mocked on the frontend. Live job execution requires backend
-              worker integration.
-            </span>
-          </div>
-          <button
-            type="button"
-            onClick={() => setRetryNoticeJob(null)}
-            aria-label="Dismiss retry notice"
-            className="cursor-pointer rounded p-0.5 text-amber-700 hover:bg-amber-100 focus-visible:ring-2 focus-visible:ring-amber-600 focus-visible:outline-none"
-          >
-            <X className="h-3.5 w-3.5" aria-hidden="true" />
-          </button>
-        </div>
-      )}
-
-      <div className="overflow-x-auto">
-        {filteredAndSortedJobs.length === 0 ? (
-          <div className="flex flex-col items-center justify-center px-6 py-12 text-center">
-            <p className="text-sm font-medium text-zinc-900">
-              No matching sync jobs
-            </p>
-            <p className="mt-1 text-xs text-zinc-500">
-              Adjust your search query or status filter to view pipeline runs.
-            </p>
-            <Button
-              variant="secondary"
-              size="sm"
-              onClick={clearFilters}
-              className="mt-4"
+      <div className="flex flex-wrap items-center gap-1.5 border-b border-zinc-100 px-5 py-2.5 dark:border-zinc-800">
+        {STATUS_FILTERS.map((filter) => {
+          const active = filter === statusFilter
+          return (
+            <button
+              key={filter}
+              type="button"
+              onClick={() => setStatusFilter(filter)}
+              aria-pressed={active}
+              className={`cursor-pointer rounded-md px-2.5 py-1 text-xs font-medium transition-colors focus-visible:ring-2 focus-visible:ring-emerald-600 focus-visible:outline-none ${
+                active
+                  ? 'bg-zinc-900 text-white dark:bg-zinc-100 dark:text-zinc-900'
+                  : 'text-zinc-600 hover:bg-zinc-100 hover:text-zinc-900 dark:text-zinc-400 dark:hover:bg-zinc-800 dark:hover:text-zinc-100'
+              }`}
             >
-              Clear filters
-            </Button>
-          </div>
-        ) : (
-          <table className="w-full min-w-[740px] border-collapse text-left text-xs">
+              {filter}
+            </button>
+          )
+        })}
+      </div>
+
+      {isLoading && runs.length === 0 ? (
+        <div className="px-5 py-10 text-center text-xs text-zinc-500">
+          Loading recent execution runs…
+        </div>
+      ) : filteredAndSorted.length === 0 ? (
+        <div className="px-5 py-10 text-center text-xs text-zinc-500 dark:text-zinc-400">
+          {runs.length === 0 ? (
+            <>
+              No sync runs executed yet.{' '}
+              <Link
+                to="/pipelines"
+                className="font-medium text-emerald-700 hover:underline dark:text-emerald-400"
+              >
+                Open Pipelines
+              </Link>{' '}
+              to run a manual or scheduled sync.
+            </>
+          ) : (
+            'No runs match the current filter.'
+          )}
+        </div>
+      ) : (
+        <div className="overflow-x-auto">
+          <table className="w-full border-collapse text-left text-xs">
             <thead>
-              <tr className="border-b border-zinc-200/80 bg-zinc-50/70 text-[11px] font-medium tracking-wide text-zinc-500 uppercase">
+              <tr className="border-b border-zinc-100 bg-zinc-50/60 text-[11px] font-medium tracking-wider text-zinc-500 uppercase dark:border-zinc-800 dark:bg-zinc-950/60 dark:text-zinc-400">
                 <th className="px-5 py-2.5">
                   <button
                     type="button"
-                    onClick={() => handleSort('name')}
-                    className="inline-flex cursor-pointer items-center gap-1 hover:text-zinc-900 focus-visible:underline focus-visible:outline-none"
+                    onClick={() => handleSort('pipeline')}
+                    className="inline-flex cursor-pointer items-center gap-1 hover:text-zinc-900 dark:hover:text-zinc-100"
                   >
-                    Job name
-                    {renderSortIcon('name')}
+                    Pipeline
+                    <ArrowUpDown className="h-3 w-3 opacity-60" />
                   </button>
                 </th>
-                <th className="px-4 py-2.5">Source → Destination</th>
-                <th className="px-4 py-2.5">Status</th>
-                <th className="px-4 py-2.5 text-right">
+                <th className="px-3 py-2.5">Flow</th>
+                <th className="px-3 py-2.5">Status</th>
+                <th className="px-3 py-2.5 text-right">
                   <button
                     type="button"
-                    onClick={() => handleSort('records')}
-                    className="inline-flex cursor-pointer items-center gap-1 hover:text-zinc-900 focus-visible:underline focus-visible:outline-none"
+                    onClick={() => handleSort('committed')}
+                    className="inline-flex cursor-pointer items-center gap-1 hover:text-zinc-900 dark:hover:text-zinc-100"
                   >
-                    Records
-                    {renderSortIcon('records')}
+                    Committed
+                    <ArrowUpDown className="h-3 w-3 opacity-60" />
                   </button>
                 </th>
-                <th className="px-4 py-2.5 text-right">
+                <th className="px-3 py-2.5 text-right">
                   <button
                     type="button"
                     onClick={() => handleSort('duration')}
-                    className="inline-flex cursor-pointer items-center gap-1 hover:text-zinc-900 focus-visible:underline focus-visible:outline-none"
+                    className="inline-flex cursor-pointer items-center gap-1 hover:text-zinc-900 dark:hover:text-zinc-100"
                   >
                     Duration
-                    {renderSortIcon('duration')}
+                    <ArrowUpDown className="h-3 w-3 opacity-60" />
                   </button>
                 </th>
-                <th className="px-4 py-2.5 text-right">
+                <th className="px-5 py-2.5 text-right">
                   <button
                     type="button"
-                    onClick={() => handleSort('lastRun')}
-                    className="inline-flex cursor-pointer items-center gap-1 hover:text-zinc-900 focus-visible:underline focus-visible:outline-none"
+                    onClick={() => handleSort('created')}
+                    className="inline-flex cursor-pointer items-center gap-1 hover:text-zinc-900 dark:hover:text-zinc-100"
                   >
-                    Last run
-                    {renderSortIcon('lastRun')}
+                    Started
+                    <ArrowUpDown className="h-3 w-3 opacity-60" />
                   </button>
                 </th>
-                <th className="px-5 py-2.5 text-right">Action</th>
               </tr>
             </thead>
-            <tbody className="divide-y divide-zinc-100">
-              {filteredAndSortedJobs.map((job) => {
-                const badgeProps = getStatusBadgeProps(job.status)
-                const isMockRetried = Boolean(mockRetriedIds[job.id])
-
+            <tbody className="divide-y divide-zinc-100 dark:divide-zinc-800">
+              {filteredAndSorted.slice(0, 10).map((run) => {
+                const st = getRunStatusDisplay(run.status)
+                const committed =
+                  run.counters.rowsInserted + run.counters.rowsUpdated
+                const srcType = (run.sourceConnectorType ?? 'PostgreSQL') as ConnectorType
+                const dstType = (run.destinationConnectorType ?? 'PostgreSQL') as ConnectorType
                 return (
                   <tr
-                    key={job.id}
-                    onClick={() => navigate(`/sync-jobs/${job.id}`)}
+                    key={run.id}
+                    onClick={() => navigate(`/runs/${run.id}`)}
                     onKeyDown={(e) => {
                       if (e.key === 'Enter' || e.key === ' ') {
                         e.preventDefault()
-                        navigate(`/sync-jobs/${job.id}`)
+                        navigate(`/runs/${run.id}`)
                       }
                     }}
                     tabIndex={0}
-                    className="cursor-pointer transition-colors hover:bg-zinc-50/90 focus-visible:bg-emerald-50/40 focus-visible:outline-none"
+                    className="cursor-pointer transition-colors hover:bg-zinc-50/80 focus-visible:bg-emerald-50/40 focus-visible:outline-none dark:hover:bg-zinc-950/60"
                   >
                     <td className="px-5 py-3">
-                      <div className="font-mono text-xs font-medium text-zinc-900">
-                        {job.name}
+                      <div className="font-semibold text-zinc-900 dark:text-zinc-100">
+                        {run.pipelineName || run.pipelineId.slice(0, 8)}
                       </div>
                       <div className="mt-0.5 text-[11px] text-zinc-500">
-                        {job.schedule}
+                        {run.triggerType === 'scheduled' ? 'Scheduled' : 'Manual'} ·{' '}
+                        {run.syncMode === 'incremental' ? 'Incremental' : 'Full'}
                       </div>
                     </td>
-
-                    <td className="px-4 py-3">
-                      <div className="flex items-center gap-2 text-zinc-700">
-                        <span className="inline-flex items-center gap-1.5">
-                          <ConnectorIcon type={job.sourceType} size="sm" />
-                          <span className="font-medium text-zinc-800">
-                            {job.sourceName}
-                          </span>
-                        </span>
-                        <ArrowRight
-                          className="h-3 w-3 shrink-0 text-zinc-400"
-                          aria-hidden="true"
-                        />
-                        <span className="inline-flex items-center gap-1.5">
-                          <ConnectorIcon type={job.destinationType} size="sm" />
-                          <span className="font-medium text-zinc-800">
-                            {job.destinationName}
-                          </span>
-                        </span>
+                    <td className="px-3 py-3">
+                      <div className="inline-flex items-center gap-1.5 text-[11px] text-zinc-600 dark:text-zinc-300">
+                        <ConnectorIcon type={srcType} />
+                        <ArrowRight className="h-3 w-3 text-zinc-400" />
+                        <ConnectorIcon type={dstType} />
                       </div>
                     </td>
-
-                    <td className="px-4 py-3">
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        <Badge
-                          tone={badgeProps.tone}
-                          dot={badgeProps.dot}
-                          pulseDot={badgeProps.pulseDot}
-                        >
-                          {job.status}
-                        </Badge>
-                        {isMockRetried && (
-                          <span className="rounded border border-amber-200 bg-amber-50 px-1.5 py-0.5 text-[10px] font-medium text-amber-800">
-                            Mock retry noted
-                          </span>
-                        )}
-                      </div>
+                    <td className="px-3 py-3">
+                      <Badge
+                        tone={st.tone}
+                        dot={st.dot}
+                        pulseDot={['running', 'recovering'].includes(run.status)}
+                      >
+                        {st.label}
+                      </Badge>
                     </td>
-
-                    <td className="px-4 py-3 text-right font-medium text-zinc-900 tabular-nums">
-                      {job.recordsProcessed.toLocaleString()}
+                    <td className="px-3 py-3 text-right font-mono text-zinc-800 tabular-nums dark:text-zinc-200">
+                      {committed.toLocaleString()}
                     </td>
-
-                    <td className="px-4 py-3 text-right text-zinc-600 tabular-nums">
-                      {formatDuration(job.durationSeconds)}
+                    <td className="px-3 py-3 text-right font-mono text-zinc-600 tabular-nums dark:text-zinc-400">
+                      {formatRunDuration(run.durationMs)}
                     </td>
-
-                    <td className="px-4 py-3 text-right text-zinc-500 tabular-nums">
-                      {job.lastRunLabel}
-                    </td>
-
-                    <td className="px-5 py-3 text-right">
-                      {job.status === 'Failed' ? (
-                        <button
-                          type="button"
-                          onClick={(e) => {
-                            e.stopPropagation()
-                            handleMockRetry(job)
-                          }}
-                          title="Simulate retry (backend integration pending)"
-                          className="inline-flex cursor-pointer items-center gap-1 rounded border border-zinc-200 bg-white px-2 py-1 text-[11px] font-medium text-zinc-700 transition-colors hover:border-zinc-300 hover:bg-zinc-50 hover:text-zinc-900 focus-visible:ring-2 focus-visible:ring-emerald-600 focus-visible:outline-none"
-                        >
-                          <RotateCcw className="h-3 w-3" aria-hidden="true" />
-                          {isMockRetried ? 'Retried (mock)' : 'Retry'}
-                        </button>
-                      ) : (
-                        <span className="text-[11px] font-medium text-zinc-400">
-                          View
-                        </span>
-                      )}
+                    <td className="px-5 py-3 text-right text-zinc-500 tabular-nums dark:text-zinc-400">
+                      {formatPipelineTimestamp(run.createdAt)}
                     </td>
                   </tr>
                 )
               })}
             </tbody>
           </table>
-        )}
-      </div>
+        </div>
+      )}
     </Card>
   )
 }

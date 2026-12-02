@@ -1,4 +1,5 @@
 @import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
 
 :root {
   color-scheme: light;
@@ -14,6 +15,22 @@
   --db-accent-hover: #047857;
   --db-accent-soft: #ecfdf5;
   --db-accent-border: #a7f3d0;
+}
+
+html.dark {
+  color-scheme: dark;
+  --db-bg: #09090b;
+  --db-surface: #18181b;
+  --db-surface-subtle: #27272a;
+  --db-border: #27272a;
+  --db-border-strong: #3f3f46;
+  --db-text-primary: #f4f4f5;
+  --db-text-secondary: #d4d4d8;
+  --db-text-muted: #a1a1aa;
+  --db-accent: #10b981;
+  --db-accent-hover: #059669;
+  --db-accent-soft: #064e3b;
+  --db-accent-border: #047857;
 }
 
 @layer base {

@@ -1163,6 +1163,7 @@ class ScheduleRepository(BaseRepository):
         idempotency_mode: str | None,
         expected_schedule_version: int | None = None,
         max_concurrent_executions: int | None = None,
+        owner_instance_id: str | None = None,
         conn: Any | None = None,
     ) -> tuple[SyncRunResponse, ScheduledExecutionJobResponse]:
         """Atomically verify eligibility/capacity, create a pending run, and dispatch job."""
@@ -1176,7 +1177,8 @@ class ScheduleRepository(BaseRepository):
                 execution_snapshot, execution_metadata,
                 cursor_strategy, cursor_field_path, cursor_before,
                 max_retries, idempotency_mode,
-                schedule_id, scheduled_job_id, scheduled_for, dispatch_delay_ms
+                schedule_id, scheduled_job_id, scheduled_for, dispatch_delay_ms,
+                owner_instance_id
             )
             VALUES (
                 %s, %s, %s, %s, %s,
@@ -1184,7 +1186,7 @@ class ScheduleRepository(BaseRepository):
                 %s, %s, %s, %s,
                 %s, %s, %s, %s, %s,
                 %s, %s,
-                %s, %s, %s, %s
+                %s, %s, %s, %s, %s::uuid
             )
             RETURNING __RET__
         """.replace("__RET__", _RUN_RETURNING_COLS)
@@ -1359,6 +1361,7 @@ class ScheduleRepository(BaseRepository):
                         job_id,
                         scheduled_for,
                         max(0, dispatch_delay_ms),
+                        owner_instance_id,
                     ),
                 )
                 run_row = await cur_run.fetchone()

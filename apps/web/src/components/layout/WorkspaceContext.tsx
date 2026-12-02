@@ -1,37 +1,38 @@
-import { createContext, useContext, useMemo, useState } from 'react'
+import { createContext, useContext, useEffect, useMemo, useState } from 'react'
 import type { ReactNode } from 'react'
-import {
-  MOCK_DASHBOARD_BY_WORKSPACE,
-  MOCK_WORKSPACES,
-} from '../../data/mockDashboardData'
-import type { Workspace, WorkspaceDashboardSnapshot } from '../../types/dashboard'
+
+export type ThemeMode = 'light' | 'dark'
 
 interface WorkspaceContextValue {
-  workspaces: Workspace[]
-  activeWorkspace: Workspace
-  setWorkspaceId: (id: string) => void
-  dashboardData: WorkspaceDashboardSnapshot
+  theme: ThemeMode
+  setTheme: (theme: ThemeMode) => void
+  toggleTheme: () => void
+  instanceLabel: string
 }
 
 const WorkspaceContext = createContext<WorkspaceContextValue | null>(null)
 
 export function WorkspaceProvider({ children }: { children: ReactNode }) {
-  const [workspaceId, setWorkspaceId] = useState<string>(MOCK_WORKSPACES[0].id)
+  const [theme, setTheme] = useState<ThemeMode>('light')
 
-  const value = useMemo<WorkspaceContextValue>(() => {
-    const activeWorkspace =
-      MOCK_WORKSPACES.find((w) => w.id === workspaceId) ?? MOCK_WORKSPACES[0]
-    const dashboardData =
-      MOCK_DASHBOARD_BY_WORKSPACE[activeWorkspace.id] ??
-      MOCK_DASHBOARD_BY_WORKSPACE[MOCK_WORKSPACES[0].id]
-
-    return {
-      workspaces: MOCK_WORKSPACES,
-      activeWorkspace,
-      setWorkspaceId,
-      dashboardData,
+  useEffect(() => {
+    const root = document.documentElement
+    if (theme === 'dark') {
+      root.classList.add('dark')
+    } else {
+      root.classList.remove('dark')
     }
-  }, [workspaceId])
+  }, [theme])
+
+  const value = useMemo<WorkspaceContextValue>(
+    () => ({
+      theme,
+      setTheme,
+      toggleTheme: () => setTheme((prev) => (prev === 'light' ? 'dark' : 'light')),
+      instanceLabel: 'Local Control Plane',
+    }),
+    [theme],
+  )
 
   return (
     <WorkspaceContext.Provider value={value}>

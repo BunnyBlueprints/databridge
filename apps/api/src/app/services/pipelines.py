@@ -12,7 +12,7 @@ from app.repositories.cursors import PipelineCursorRecord, PipelineCursorReposit
 from app.repositories.mappings import MappingRepository
 from app.repositories.pipelines import PipelineRepository
 from app.repositories.schemas import SchemaRepository
-from app.repositories.sync_runs import SyncRunRepository
+from app.repositories.sync_runs import GLOBAL_ADMISSION_LOCK_KEY, SyncRunRepository
 from app.schemas.connections import ConnectionApiError
 from app.schemas.mappings import MappingResponse
 from app.schemas.pipelines import (
@@ -523,13 +523,27 @@ class PipelineService:
         *,
         expected_version: int | None = None,
     ) -> PipelineResponse:
-        """Disable a pipeline cleanly."""
+        """Disable a pipeline cleanly under global admission lock coordination."""
         canonical_id = _parse_pipeline_uuid(pipeline_id)
-        updated = await self._pipeline_repo.set_enabled(
-            canonical_id,
-            enabled=False,
-            expected_version=expected_version,
-        )
+        db_mgr = getattr(self._pipeline_repo, "_db", None)
+        if db_mgr is not None and getattr(db_mgr, "is_open", False):
+            async with self._pipeline_repo.transaction() as tx_conn:
+                await tx_conn.execute(
+                    "SELECT pg_advisory_xact_lock(%s)",
+                    (GLOBAL_ADMISSION_LOCK_KEY,),
+                )
+                updated = await self._pipeline_repo.set_enabled(
+                    canonical_id,
+                    enabled=False,
+                    expected_version=expected_version,
+                    conn=tx_conn,
+                )
+        else:
+            updated = await self._pipeline_repo.set_enabled(
+                canonical_id,
+                enabled=False,
+                expected_version=expected_version,
+            )
         if updated is None:
             raise ConnectionApiError(
                 error_code="PIPELINE_NOT_FOUND",
@@ -544,20 +558,41 @@ class PipelineService:
         *,
         expected_version: int | None = None,
     ) -> PipelineResponse:
-        """Retire a pipeline into immutable archived state."""
+        """Retire a pipeline into immutable archived state and auto-disable its schedule."""
         canonical_id = _parse_pipeline_uuid(pipeline_id)
-        archived = await self._pipeline_repo.archive(
-            canonical_id,
-            expected_version=expected_version,
-        )
-        if archived is None:
-            raise ConnectionApiError(
-                error_code="PIPELINE_NOT_FOUND",
-                message="Pipeline not found.",
-                http_status=status.HTTP_404_NOT_FOUND,
+        db_mgr = getattr(self._pipeline_repo, "_db", None)
+        if db_mgr is not None and getattr(db_mgr, "is_open", False):
+            async with self._pipeline_repo.transaction() as tx_conn:
+                await tx_conn.execute(
+                    "SELECT pg_advisory_xact_lock(%s)",
+                    (GLOBAL_ADMISSION_LOCK_KEY,),
+                )
+                archived = await self._pipeline_repo.archive(
+                    canonical_id,
+                    expected_version=expected_version,
+                    conn=tx_conn,
+                )
+                if archived is None:
+                    raise ConnectionApiError(
+                        error_code="PIPELINE_NOT_FOUND",
+                        message="Pipeline not found.",
+                        http_status=status.HTTP_404_NOT_FOUND,
+                    )
+                if self._schedule_repo is not None:
+                    await self._schedule_repo.disable_by_pipeline_id(canonical_id, conn=tx_conn)
+        else:
+            archived = await self._pipeline_repo.archive(
+                canonical_id,
+                expected_version=expected_version,
             )
-        if self._schedule_repo is not None:
-            await self._schedule_repo.disable_by_pipeline_id(canonical_id)
+            if archived is None:
+                raise ConnectionApiError(
+                    error_code="PIPELINE_NOT_FOUND",
+                    message="Pipeline not found.",
+                    http_status=status.HTTP_404_NOT_FOUND,
+                )
+            if self._schedule_repo is not None:
+                await self._schedule_repo.disable_by_pipeline_id(canonical_id)
         return await self._enrich_one(archived)
 
     async def get_cursor_state(self, pipeline_id: str) -> PipelineCursorStateResponse:

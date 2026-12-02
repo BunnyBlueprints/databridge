@@ -1,10 +1,33 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
+import { homedir } from 'node:os'
+import { join } from 'node:path'
 
 const require = createRequire(import.meta.url)
-const { chromium } = require('/Users/vishal/.npm/_npx/e41f203b7505f1fb/node_modules/playwright')
+
+function loadChromium() {
+  if (process.env.PLAYWRIGHT_PATH) {
+    return require(process.env.PLAYWRIGHT_PATH).chromium
+  }
+  try {
+    return require('playwright').chromium
+  } catch {
+    const npxRoot = join(homedir(), '.npm', '_npx')
+    if (existsSync(npxRoot)) {
+      for (const entry of readdirSync(npxRoot)) {
+        const candidate = join(npxRoot, entry, 'node_modules', 'playwright')
+        if (existsSync(candidate)) {
+          return require(candidate).chromium
+        }
+      }
+    }
+    throw new Error('Playwright package not found. Install playwright or set PLAYWRIGHT_PATH.')
+  }
+}
+
+const chromium = loadChromium()
 
 const PHASE = process.env.E2E_PHASE || 'part1'
 const STATE_FILE = process.env.E2E_STATE_FILE || '/tmp/e2e11_state.json'

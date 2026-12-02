@@ -3,8 +3,8 @@ import {
   Activity,
   ArrowRight,
   Cable,
-  PlaySquare,
-  Workflow,
+  CalendarClock,
+  Layers,
 } from 'lucide-react'
 import {
   Card,
@@ -16,34 +16,34 @@ import {
 
 const QUICK_ACTIONS = [
   {
-    title: 'Create Sync Job',
-    description: 'Configure a source-to-destination pipeline',
-    to: '/sync-jobs/new',
-    icon: PlaySquare,
+    title: 'Create Pipeline',
+    description: 'Configure full or incremental sync execution',
+    to: '/pipelines/new',
+    icon: Layers,
   },
   {
     title: 'Add Connection',
-    description: 'Register a database, API, or file connector',
+    description: 'Register and test PostgreSQL, MongoDB, or other connectors',
     to: '/connections',
     icon: Cable,
   },
   {
-    title: 'Open Mapping Studio',
-    description: 'Inspect field mappings and transforms',
-    to: '/mapping-studio',
-    icon: Workflow,
+    title: 'Manage Schedules',
+    description: 'Inspect worker health and recurring triggers',
+    to: '/schedules',
+    icon: CalendarClock,
   },
   {
-    title: 'View Activity Logs',
-    description: 'Audit historical runs and platform events',
-    to: '/activity-logs',
+    title: 'Run Monitor',
+    description: 'Inspect run logs, checkpoints, and retention',
+    to: '/runs',
     icon: Activity,
   },
 ] as const
 
 export function QuickActions() {
   return (
-    <Card>
+    <Card className="dark:border-zinc-800 dark:bg-zinc-900">
       <CardHeader>
         <div>
           <CardTitle>Quick Actions</CardTitle>
@@ -58,17 +58,17 @@ export function QuickActions() {
             <Link
               key={action.to}
               to={action.to}
-              className="group flex items-center justify-between gap-3 rounded-md border border-zinc-200/80 bg-zinc-50/50 p-3 transition-colors hover:border-emerald-300/80 hover:bg-emerald-50/40 focus-visible:ring-2 focus-visible:ring-emerald-600 focus-visible:outline-none"
+              className="group flex items-center justify-between gap-3 rounded-md border border-zinc-200/80 bg-zinc-50/50 p-3 transition-colors hover:border-emerald-300/80 hover:bg-emerald-50/40 focus-visible:ring-2 focus-visible:ring-emerald-600 focus-visible:outline-none dark:border-zinc-800 dark:bg-zinc-950/60 dark:hover:border-emerald-800 dark:hover:bg-emerald-950/20"
             >
               <div className="flex min-w-0 items-center gap-3">
-                <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-md border border-zinc-200/80 bg-white text-zinc-600 transition-colors group-hover:border-emerald-200 group-hover:text-emerald-700">
+                <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-md border border-zinc-200/80 bg-white text-zinc-600 transition-colors group-hover:border-emerald-200 group-hover:text-emerald-700 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-300">
                   <Icon className="h-4 w-4" aria-hidden="true" />
                 </span>
                 <div className="min-w-0">
-                  <div className="truncate text-xs font-semibold text-zinc-900">
+                  <div className="truncate text-xs font-semibold text-zinc-900 dark:text-zinc-100">
                     {action.title}
                   </div>
-                  <div className="truncate text-[11px] text-zinc-500">
+                  <div className="truncate text-[11px] text-zinc-500 dark:text-zinc-400">
                     {action.description}
                   </div>
                 </div>

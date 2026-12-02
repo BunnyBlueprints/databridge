@@ -1,12 +1,5 @@
 import { useId } from 'react'
-import {
-  Activity,
-  Cable,
-  CheckCircle2,
-  DatabaseZap,
-  TrendingDown,
-  TrendingUp,
-} from 'lucide-react'
+import { Activity, Cable, DatabaseZap, Layers } from 'lucide-react'
 import type { KpiMetricData } from '../../types/dashboard'
 import { Card } from '../ui/Card'
 
@@ -19,7 +12,7 @@ function Sparkline({
   tone,
 }: {
   values: number[]
-  tone: 'emerald' | 'rose' | 'slate'
+  tone: 'emerald' | 'rose' | 'amber' | 'slate'
 }) {
   const gradientId = useId()
   if (values.length < 2) return null
@@ -45,7 +38,13 @@ function Sparkline({
   const areaPath = `${linePath} L ${coords[coords.length - 1].x.toFixed(1)} ${height} L ${coords[0].x.toFixed(1)} ${height} Z`
 
   const strokeColor =
-    tone === 'rose' ? '#e11d48' : tone === 'slate' ? '#64748b' : '#059669'
+    tone === 'rose'
+      ? '#e11d48'
+      : tone === 'amber'
+        ? '#d97706'
+        : tone === 'slate'
+          ? '#64748b'
+          : '#059669'
 
   return (
     <svg
@@ -81,75 +80,61 @@ function Sparkline({
 }
 
 function MetricIcon({ id }: { id: KpiMetricData['id'] }) {
-  const iconClass = 'h-4 w-4 text-zinc-500'
+  const iconClass = 'h-4 w-4 text-zinc-500 dark:text-zinc-400'
   switch (id) {
     case 'connections':
       return <Cable className={iconClass} aria-hidden="true" />
-    case 'sync_jobs':
+    case 'pipelines':
+      return <Layers className={iconClass} aria-hidden="true" />
+    case 'active_runs':
       return <Activity className={iconClass} aria-hidden="true" />
-    case 'records_processed':
+    case 'volume':
       return <DatabaseZap className={iconClass} aria-hidden="true" />
-    case 'success_rate':
-      return <CheckCircle2 className={iconClass} aria-hidden="true" />
   }
 }
 
 export function MetricCard({ metric }: MetricCardProps) {
-  const sparkTone: 'emerald' | 'rose' | 'slate' = metric.trend
-    ? metric.trend.isPositive
-      ? 'emerald'
-      : 'rose'
-    : metric.indicator?.tone === 'neutral'
+  const sparkTone: 'emerald' | 'rose' | 'amber' | 'slate' =
+    metric.indicator?.tone === 'neutral'
       ? 'slate'
-      : 'emerald'
+      : (metric.indicator?.tone ?? 'emerald')
 
   return (
-    <Card className="flex h-full flex-col justify-between p-4 transition-colors hover:border-zinc-300/90">
+    <Card className="flex h-full flex-col justify-between p-4 transition-colors hover:border-zinc-300/90 dark:border-zinc-800 dark:bg-zinc-900 dark:hover:border-zinc-700">
       <div className="flex items-center justify-between gap-2">
-        <span className="text-xs font-medium text-zinc-500">
+        <span className="text-xs font-medium text-zinc-500 dark:text-zinc-400">
           {metric.label}
         </span>
-        <span className="flex h-7 w-7 items-center justify-center rounded-md border border-zinc-100 bg-zinc-50">
+        <span className="flex h-7 w-7 items-center justify-center rounded-md border border-zinc-100 bg-zinc-50 dark:border-zinc-800 dark:bg-zinc-950">
           <MetricIcon id={metric.id} />
         </span>
       </div>
 
       <div className="mt-3 flex items-end justify-between gap-3">
         <div className="min-w-0">
-          <div className="text-2xl font-semibold tracking-tight text-zinc-950 tabular-nums">
+          <div className="text-2xl font-semibold tracking-tight text-zinc-950 tabular-nums dark:text-zinc-100">
             {metric.value}
           </div>
         </div>
         <Sparkline values={metric.sparkline} tone={sparkTone} />
       </div>
 
-      <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-zinc-100 pt-2.5 text-xs">
-        <span className="truncate text-zinc-500">{metric.secondaryText}</span>
-
-        {metric.trend && (
-          <span
-            className={`inline-flex items-center gap-1 font-medium tabular-nums ${
-              metric.trend.isPositive ? 'text-emerald-700' : 'text-rose-700'
-            }`}
-          >
-            {metric.trend.direction === 'up' ? (
-              <TrendingUp className="h-3.5 w-3.5" aria-hidden="true" />
-            ) : (
-              <TrendingDown className="h-3.5 w-3.5" aria-hidden="true" />
-            )}
-            {metric.trend.value}
-          </span>
-        )}
+      <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-zinc-100 pt-2.5 text-xs dark:border-zinc-800">
+        <span className="truncate text-zinc-500 dark:text-zinc-400">
+          {metric.secondaryText}
+        </span>
 
         {metric.indicator && (
-          <span className="inline-flex items-center gap-1.5 font-medium text-zinc-700">
+          <span className="inline-flex items-center gap-1.5 font-medium text-zinc-700 dark:text-zinc-300">
             <span
               className={`h-1.5 w-1.5 rounded-full ${
                 metric.indicator.tone === 'emerald'
                   ? 'bg-emerald-500'
                   : metric.indicator.tone === 'amber'
                     ? 'bg-amber-500'
-                    : 'bg-zinc-400'
+                    : metric.indicator.tone === 'rose'
+                      ? 'bg-rose-500'
+                      : 'bg-zinc-400'
               }`}
               aria-hidden="true"
             />

@@ -290,6 +290,9 @@ class _FakeRunRepo:
     async def count_active_runs(self) -> int:
         return self.active_count
 
+    async def heartbeat_worker_instance(self, *args: Any, **kwargs: Any) -> None:
+        del args, kwargs
+
 
 class _FakeExecService:
     def __init__(self) -> None:

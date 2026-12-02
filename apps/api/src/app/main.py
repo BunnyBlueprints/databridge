@@ -1,5 +1,8 @@
 """FastAPI application factory and ASGI entrypoint."""
 
+import logging
+import socket
+import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
@@ -178,6 +181,7 @@ def create_app(
     """Create and configure the FastAPI application instance."""
     resolved_settings = settings or get_settings()
     configure_logging(resolved_settings.log_level)
+    logger = logging.getLogger("databridge.api")
 
     resolved_encryption_service = credential_encryption_service
     if resolved_encryption_service is None:
@@ -187,18 +191,37 @@ def create_app(
             )
 
     resolved_db_manager = database_manager or DatabaseManager(resolved_settings)
+    instance_id = str(uuid.uuid4())
+    host_label = socket.gethostname()[:120]
+    worker_lease_seconds = max(30, int(resolved_settings.scheduler_job_lease_seconds))
 
     @asynccontextmanager
     async def lifespan(application: FastAPI) -> AsyncIterator[None]:
         await application.state.database_manager.startup()
         if getattr(application.state.database_manager, "is_open", False):
-            await application.state.sync_execution_service.recover_interrupted_runs()
+            try:
+                await application.state.sync_run_repository.register_worker_instance(
+                    instance_id,
+                    host_label=host_label,
+                    lease_seconds=worker_lease_seconds,
+                )
+            except Exception as reg_exc:
+                logger.debug("Worker instance registration skipped: %s", type(reg_exc).__name__)
+            if resolved_settings.execution_auto_recovery_on_startup:
+                await application.state.sync_execution_service.recover_interrupted_runs()
+            else:
+                logger.info("Automatic startup execution recovery is disabled via configuration.")
             await application.state.scheduler_service.start()
         try:
             yield
         finally:
             await application.state.scheduler_service.shutdown()
             await application.state.sync_execution_service.shutdown_active_runs()
+            if getattr(application.state.database_manager, "is_open", False):
+                try:
+                    await application.state.sync_run_repository.stop_worker_instance(instance_id)
+                except Exception as stop_exc:
+                    logger.debug("Worker instance stop skipped: %s", type(stop_exc).__name__)
             await application.state.database_manager.shutdown()
 
     docs_url = "/docs" if resolved_settings.enable_api_docs else None
@@ -287,6 +310,7 @@ def create_app(
         log_max_context_bytes=resolved_settings.execution_log_max_context_bytes,
         log_max_message_chars=resolved_settings.execution_log_max_message_chars,
         max_concurrent_executions=resolved_settings.scheduler_max_concurrent_executions,
+        instance_id=instance_id,
     )
     monitoring_service = MonitoringService(
         sync_run_repo=sync_run_repo,
@@ -316,6 +340,7 @@ def create_app(
         max_interval_seconds=resolved_settings.scheduler_max_interval_seconds,
         max_catchup_occurrences=resolved_settings.scheduler_max_catchup_occurrences,
         shutdown_timeout_seconds=resolved_settings.scheduler_shutdown_timeout_seconds,
+        instance_id=instance_id,
     )
 
     application.state.settings = resolved_settings

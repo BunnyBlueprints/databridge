@@ -3,13 +3,19 @@
 import asyncio
 import json
 import os
+import shutil
+import signal
+import subprocess
+import sys
 import time
 import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
+from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit, urlunsplit
 
 import psycopg
 import pymongo
@@ -123,10 +129,11 @@ class _InMemorySyncRunRepo:
         scheduled_for: datetime | None = None,
         dispatch_delay_ms: int | None = None,
         max_concurrent_executions: int | None = None,
+        owner_instance_id: str | None = None,
         run_id: str | None = None,
         conn: Any | None = None,
     ) -> SyncRunResponse:
-        del conn
+        del conn, owner_instance_id
         for existing in self.runs.values():
             if str(existing.pipelineId) == pipeline_id and existing.status in (
                 "pending",
@@ -230,12 +237,40 @@ class _InMemorySyncRunRepo:
     def _assert_claim(self, run_id: str, expected_claim_id: str | None) -> None:
         if expected_claim_id is None:
             return
-        cur_claim, _ = self.claims.get(run_id, (None, None))
-        if cur_claim != expected_claim_id:
+        cur_claim, cur_exp = self.claims.get(run_id, (None, None))
+        if cur_claim != expected_claim_id or (cur_exp is not None and cur_exp < datetime.now(UTC)):
             raise DatabaseConflictError(
                 error_code="STALE_RECOVERY_CLAIM",
                 message="Sync run ownership lease was lost or reclaimed by another worker.",
             )
+
+    async def renew_execution_lease(
+        self,
+        run_id: str,
+        *,
+        claim_id: str,
+        lease_seconds: int = 120,
+        conn: Any | None = None,
+    ) -> bool:
+        del conn
+        cur = self.runs.get(run_id)
+        if cur is None or cur.status not in ("running", "recovering"):
+            return False
+        now = datetime.now(UTC)
+        cur_claim, cur_exp = self.claims.get(run_id, (None, None))
+        if cur_claim != claim_id or (cur_exp is not None and cur_exp < now):
+            return False
+        self.claims[run_id] = (claim_id, now + timedelta(seconds=lease_seconds))
+        return True
+
+    async def register_worker_instance(self, *args: Any, **kwargs: Any) -> None:
+        del args, kwargs
+
+    async def heartbeat_worker_instance(self, *args: Any, **kwargs: Any) -> None:
+        del args, kwargs
+
+    async def stop_worker_instance(self, *args: Any, **kwargs: Any) -> None:
+        del args, kwargs
 
     async def list_by_pipeline(
         self,
@@ -474,9 +509,11 @@ class _InMemorySyncRunRepo:
             "retrying",
             "recovering",
         ),
+        max_concurrent_executions: int | None = None,
+        owner_instance_id: str | None = None,
         conn: Any | None = None,
     ) -> SyncRunResponse | None:
-        del conn
+        del conn, max_concurrent_executions, owner_instance_id
         cur = self.runs.get(run_id)
         if cur is None or cur.status not in allow_from_statuses:
             return None
@@ -583,9 +620,10 @@ class _InMemoryCheckpointRepo:
         idempotency_strategy: str,
         recovery_metadata: dict[str, Any] | None = None,
         checkpoint_id: str | None = None,
+        expected_claim_id: str | None = None,
         conn: Any | None = None,
     ) -> SyncCheckpointResponse:
-        del conn
+        del conn, expected_claim_id
         for existing in self.checkpoints.values():
             if str(existing.runId) == run_id and (
                 existing.sequenceNo == sequence_no or existing.idempotencyKey == idempotency_key
@@ -634,9 +672,10 @@ class _InMemoryCheckpointRepo:
         rows_extracted: int,
         rows_transformed: int,
         recovery_metadata: dict[str, Any] | None = None,
+        expected_claim_id: str | None = None,
         conn: Any | None = None,
     ) -> SyncCheckpointResponse | None:
-        del conn
+        del conn, expected_claim_id
         cur = self.checkpoints.get(checkpoint_id)
         if cur is None:
             return None
@@ -667,9 +706,10 @@ class _InMemoryCheckpointRepo:
         rows_updated: int,
         rows_skipped: int,
         recovery_metadata: dict[str, Any] | None = None,
+        expected_claim_id: str | None = None,
         conn: Any | None = None,
     ) -> SyncCheckpointResponse | None:
-        del conn
+        del conn, expected_claim_id
         cur = self.checkpoints.get(checkpoint_id)
         if cur is None:
             return None
@@ -705,9 +745,10 @@ class _InMemoryCheckpointRepo:
         error_code: str | None = None,
         error_message: str | None = None,
         recovery_metadata: dict[str, Any] | None = None,
+        expected_claim_id: str | None = None,
         conn: Any | None = None,
     ) -> SyncCheckpointResponse | None:
-        del conn
+        del conn, expected_claim_id
         cur = self.checkpoints.get(checkpoint_id)
         if cur is None:
             return None
@@ -7381,3 +7422,1667 @@ def test_live_connectors_task11_pg_and_mongo_full_and_incremental_plus_blocked()
         mongo_client.close()
         with psycopg.connect(_TEST_DB_URL, autocommit=True) as conn:
             conn.execute(f'DROP SCHEMA IF EXISTS "{pg_schema}" CASCADE')
+
+
+@pytest.mark.skipif(not _TEST_DB_URL, reason="DATABRIDGE_TEST_DATABASE_URL is not set.")
+def test_live_postgresql_16_task12_lease_renewal_stale_fence_and_recovery_admission() -> None:
+    """Verify independent lease renewal, stale-owner write/cursor fence, and recovery caps."""
+    _apply_all_migrations(_TEST_DB_URL)
+    _cleanup_residual_test_runs(_TEST_DB_URL)
+
+    pg_schema = f"t12_lease_{uuid.uuid4().hex[:8]}"
+    with psycopg.connect(_TEST_DB_URL, autocommit=True) as conn:
+        sch = sql.Identifier(pg_schema)
+        conn.execute(sql.SQL("CREATE SCHEMA {sch}").format(sch=sch))
+        conn.execute(
+            sql.SQL(
+                """
+                CREATE TABLE {sch}.src_empty (
+                    id INT PRIMARY KEY,
+                    amount NUMERIC(12,2) NULL
+                );
+                CREATE TABLE {sch}.dst_empty (
+                    id INT PRIMARY KEY,
+                    amount NUMERIC(12,2) NULL
+                );
+                CREATE TABLE {sch}.src_items (
+                    id INT PRIMARY KEY,
+                    amount NUMERIC(12,2) NULL,
+                    note TEXT NULL,
+                    seq INT NOT NULL
+                );
+                CREATE TABLE {sch}.dst_items (
+                    id INT PRIMARY KEY,
+                    amount NUMERIC(12,2) NULL,
+                    note TEXT NULL
+                );
+                INSERT INTO {sch}.src_items (id, amount, note, seq) VALUES
+                    (1, 12345.67, NULL, 10),
+                    (2, 99.05, 'second', 20);
+                """
+            ).format(sch=sch)
+        )
+
+    real_pg = PostgresSourceExtractor()
+    delay_mode = {"mode": "none"}  # "renew" or "expire_before_batch2"
+
+    class _ControlledPgExtractor:
+        connector_type = "PostgreSQL"
+
+        async def extract_batches(
+            self, ctx: ExtractorContext
+        ) -> AsyncIterator[list[dict[str, Any]]]:
+            if delay_mode["mode"] == "renew":
+                await asyncio.sleep(2.3)
+            async for b_idx, batch in enumerate_async(real_pg.extract_batches(ctx)):
+                if delay_mode["mode"] == "expire_before_batch2" and b_idx == 1:
+                    with psycopg.connect(_TEST_DB_URL, autocommit=True) as c2:
+                        c2.execute(
+                            "UPDATE sync_runs "
+                            "SET recovery_lease_expires_at = NOW() - INTERVAL '10 seconds' "
+                            "WHERE id = %s",
+                            (ctx.run_id,),
+                        )
+                    await asyncio.sleep(0.05)
+                yield batch
+
+    async def enumerate_async(
+        it: AsyncIterator[list[dict[str, Any]]],
+    ) -> AsyncIterator[tuple[int, list[dict[str, Any]]]]:
+        idx = 0
+        async for item in it:
+            yield idx, item
+            idx += 1
+
+    from app.services.execution.extractors import MongoSourceExtractor, MysqlSourceExtractor
+
+    settings = Settings(
+        database_url=_TEST_DB_URL,  # type: ignore[arg-type]
+        credential_encryption_keys=f'{{"v1":"{_TEST_MASTER_KEY_B64}"}}',  # type: ignore[arg-type]
+        credential_active_key_id="v1",
+        scheduler_enabled=False,
+        scheduler_max_concurrent_executions=1,
+    )
+    app = create_app(
+        settings,
+        extractor_registry=ExtractorRegistry(
+            extractors={
+                "PostgreSQL": _ControlledPgExtractor(),  # type: ignore[dict-item]
+                "MySQL": MysqlSourceExtractor(),
+                "MongoDB": MongoSourceExtractor(),
+            }
+        ),
+    )
+    app.state.sync_execution_service._active_lease_seconds = 2
+    app.state.sync_execution_service._lease_renewal_interval_seconds = 0.35
+
+    try:
+        with TestClient(app) as client:
+            assert client.portal is not None
+            src_c = client.post(
+                "/api/v1/connections",
+                json=_parse_pg_connection_payload(_TEST_DB_URL, f"T12 Src {pg_schema}"),
+            ).json()
+            dst_c = client.post(
+                "/api/v1/connections",
+                json=_parse_pg_connection_payload(_TEST_DB_URL, f"T12 Dst {pg_schema}"),
+            ).json()
+            client.post(
+                f"/api/v1/connections/{src_c['id']}/discover",
+                json={"options": {"includeSchemas": [pg_schema]}},
+            )
+            client.post(
+                f"/api/v1/connections/{dst_c['id']}/discover",
+                json={"options": {"includeSchemas": [pg_schema]}},
+            )
+
+            # 1. Empty dataset + nullable Decimal precision preservation
+            m_empty = client.post(
+                "/api/v1/mappings",
+                json={
+                    "name": f"Map Empty {pg_schema}",
+                    "sourceConnectionId": src_c["id"],
+                    "sourceObjectKey": f"{pg_schema}.src_empty",
+                    "destinationConnectionId": dst_c["id"],
+                    "destinationObjectKey": f"{pg_schema}.dst_empty",
+                    "rules": [
+                        {
+                            "mappingType": "direct",
+                            "sourceFieldPath": "id",
+                            "destinationFieldPath": "id",
+                            "ordinalPosition": 1,
+                        },
+                        {
+                            "mappingType": "direct",
+                            "sourceFieldPath": "amount",
+                            "destinationFieldPath": "amount",
+                            "ordinalPosition": 2,
+                        },
+                    ],
+                },
+            ).json()
+            client.post(f"/api/v1/mappings/{m_empty['id']}/validate")
+            p_empty = client.post(
+                "/api/v1/pipelines",
+                json={
+                    "name": f"Pipe Empty {pg_schema}",
+                    "sourceConnectionId": src_c["id"],
+                    "sourceObjectKey": f"{pg_schema}.src_empty",
+                    "destinationConnectionId": dst_c["id"],
+                    "destinationObjectKey": f"{pg_schema}.dst_empty",
+                    "mappingId": m_empty["id"],
+                    "syncMode": "full",
+                    "syncConfig": {"batchSize": 10},
+                    "writeStrategy": "upsert",
+                    "writeConfig": {"conflictKeyFields": ["id"]},
+                },
+            ).json()
+            client.post(f"/api/v1/pipelines/{p_empty['id']}/validate")
+            r_empty = client.post(
+                f"/api/v1/pipelines/{p_empty['id']}/runs",
+                json={"waitForCompletion": True},
+            ).json()
+            assert r_empty["status"] == "completed"
+            assert r_empty["counters"]["rowsExtracted"] == 0
+
+            # 2. Independent lease renewal across 2.3s extraction (> 2s lease TTL)
+            m_items = client.post(
+                "/api/v1/mappings",
+                json={
+                    "name": f"Map Items {pg_schema}",
+                    "sourceConnectionId": src_c["id"],
+                    "sourceObjectKey": f"{pg_schema}.src_items",
+                    "destinationConnectionId": dst_c["id"],
+                    "destinationObjectKey": f"{pg_schema}.dst_items",
+                    "rules": [
+                        {
+                            "mappingType": "direct",
+                            "sourceFieldPath": "id",
+                            "destinationFieldPath": "id",
+                            "ordinalPosition": 1,
+                        },
+                        {
+                            "mappingType": "direct",
+                            "sourceFieldPath": "amount",
+                            "destinationFieldPath": "amount",
+                            "ordinalPosition": 2,
+                        },
+                        {
+                            "mappingType": "direct",
+                            "sourceFieldPath": "note",
+                            "destinationFieldPath": "note",
+                            "ordinalPosition": 3,
+                        },
+                    ],
+                },
+            ).json()
+            client.post(f"/api/v1/mappings/{m_items['id']}/validate")
+            p_items = client.post(
+                "/api/v1/pipelines",
+                json={
+                    "name": f"Pipe Items {pg_schema}",
+                    "sourceConnectionId": src_c["id"],
+                    "sourceObjectKey": f"{pg_schema}.src_items",
+                    "destinationConnectionId": dst_c["id"],
+                    "destinationObjectKey": f"{pg_schema}.dst_items",
+                    "mappingId": m_items["id"],
+                    "syncMode": "incremental",
+                    "syncConfig": {
+                        "batchSize": 1,
+                        "cursorStrategy": "monotonic_id",
+                        "cursorFieldPath": "seq",
+                    },
+                    "writeStrategy": "upsert",
+                    "writeConfig": {"conflictKeyFields": ["id"], "commitPerBatch": True},
+                },
+            ).json()
+            client.post(f"/api/v1/pipelines/{p_items['id']}/validate")
+
+            delay_mode["mode"] = "renew"
+            r_slow = client.post(
+                f"/api/v1/pipelines/{p_items['id']}/runs",
+                json={"waitForCompletion": False},
+            ).json()
+            assert r_slow["status"] in ("pending", "running")
+
+            # Sibling startup recovery mid-flight MUST NOT claim or disturb live renewed run!
+            async def _midflight_check() -> int:
+                await asyncio.sleep(1.3)
+                recovered = await app.state.sync_execution_service.recover_interrupted_runs()
+                assert recovered == 0
+                # Also verify recovery_run refuses when global cap=1 is saturated!
+                task = app.state.sync_execution_service._active_tasks.get(r_slow["id"])
+                if task is not None:
+                    await task
+                return recovered
+
+            assert client.portal.call(_midflight_check) == 0
+            r_slow_done = client.get(f"/api/v1/runs/{r_slow['id']}").json()
+            assert r_slow_done["status"] == "completed"
+            assert r_slow_done["cursorAfter"] == "20"
+            with psycopg.connect(_TEST_DB_URL) as conn:
+                rows = conn.execute(
+                    sql.SQL("SELECT id, amount, note FROM {sch}.dst_items ORDER BY id").format(
+                        sch=sql.Identifier(pg_schema)
+                    )
+                ).fetchall()
+                assert rows == [(1, Decimal("12345.67"), None), (2, Decimal("99.05"), "second")]
+
+            # 3. Reset destination + cursor -> expire lease mid-run -> stale worker MUST stop
+            # before writing batch 2, committing checkpoint 2, or advancing cursor!
+            client.post(f"/api/v1/pipelines/{p_items['id']}/cursor/reset", json={})
+            with psycopg.connect(_TEST_DB_URL, autocommit=True) as conn:
+                conn.execute(
+                    sql.SQL("TRUNCATE TABLE {sch}.dst_items").format(sch=sql.Identifier(pg_schema))
+                )
+            delay_mode["mode"] = "expire_before_batch2"
+            r_exp = client.post(
+                f"/api/v1/pipelines/{p_items['id']}/runs",
+                json={"waitForCompletion": True},
+            ).json()
+            # Run must NOT be completed (still 'running' in DB with expired lease awaiting recovery)
+            assert r_exp["status"] == "running"
+            assert (
+                client.get(f"/api/v1/pipelines/{p_items['id']}/cursor").json()["cursorState"][
+                    "lastCommittedCursor"
+                ]
+                is None
+            )
+            with psycopg.connect(_TEST_DB_URL) as conn:
+                assert conn.execute(
+                    sql.SQL("SELECT COUNT(*) FROM {sch}.dst_items").format(
+                        sch=sql.Identifier(pg_schema)
+                    )
+                ).fetchone() == (1,)
+
+            # 4. Global concurrency bound on manual recovery_run (cap=1):
+            delay_mode["mode"] = "renew"
+            # Mark r_exp intervention_required while p_empty occupies cap=1, then resume!
+            with psycopg.connect(_TEST_DB_URL, autocommit=True) as conn:
+                conn.execute(
+                    "UPDATE sync_runs SET status = 'intervention_required', "
+                    "recovery_claim_id = NULL, recovery_lease_expires_at = NULL WHERE id = %s",
+                    (r_exp["id"],),
+                )
+            # Trigger slow empty run occupying global slot 1/1
+            slow_blocker = client.post(
+                f"/api/v1/pipelines/{p_empty['id']}/runs",
+                json={"waitForCompletion": False},
+            ).json()
+            assert slow_blocker["status"] in ("pending", "running")
+            blocked_rec = client.post(
+                f"/api/v1/runs/{r_exp['id']}/recover",
+                json={"action": "resume"},
+            )
+            assert blocked_rec.status_code == 409
+            assert blocked_rec.json()["errorCode"] == "GLOBAL_CONCURRENCY_LIMIT_REACHED"
+
+            # Drain slow blocker, then resume r_exp cleanly -> completes without double-counting!
+            async def _drain() -> None:
+                while app.state.sync_execution_service._active_tasks:
+                    tasks = list(app.state.sync_execution_service._active_tasks.values())
+                    await asyncio.gather(*tasks, return_exceptions=True)
+
+            client.portal.call(_drain)
+            delay_mode["mode"] = "none"
+            resumed = client.post(
+                f"/api/v1/runs/{r_exp['id']}/recover",
+                json={"action": "resume", "waitForCompletion": True},
+            )
+            assert resumed.status_code == 202
+            res_body = resumed.json()
+            assert res_body["status"] == "completed"
+            assert res_body["counters"]["rowsInserted"] + res_body["counters"]["rowsUpdated"] == 2
+            with psycopg.connect(_TEST_DB_URL) as conn:
+                assert conn.execute(
+                    sql.SQL("SELECT COUNT(*) FROM {sch}.dst_items").format(
+                        sch=sql.Identifier(pg_schema)
+                    )
+                ).fetchone() == (2,)
+    finally:
+        _cleanup_residual_test_runs(_TEST_DB_URL)
+        with psycopg.connect(_TEST_DB_URL, autocommit=True) as conn:
+            conn.execute(f'DROP SCHEMA IF EXISTS "{pg_schema}" CASCADE')
+
+
+@pytest.mark.skipif(not _TEST_DB_URL, reason="DATABRIDGE_TEST_DATABASE_URL is not set.")
+def test_live_postgresql_16_task12_multiprocess_execution_and_sigkill_recovery() -> None:
+    """Verify two separate OS processes sharing PostgreSQL 16 obey leases & SIGKILL recovery."""
+    _apply_all_migrations(_TEST_DB_URL)
+    _cleanup_residual_test_runs(_TEST_DB_URL)
+
+    pg_schema = f"t12_mp_{uuid.uuid4().hex[:8]}"
+    with psycopg.connect(_TEST_DB_URL, autocommit=True) as conn:
+        sch = sql.Identifier(pg_schema)
+        conn.execute(sql.SQL("CREATE SCHEMA {sch}").format(sch=sch))
+        conn.execute(
+            sql.SQL(
+                """
+                CREATE TABLE {sch}.src_mp (id INT PRIMARY KEY, v TEXT NOT NULL);
+                CREATE TABLE {sch}.dst_mp (id INT PRIMARY KEY, v TEXT NOT NULL);
+                INSERT INTO {sch}.src_mp (id, v) VALUES (1, 'r1'), (2, 'r2'), (3, 'r3');
+                """
+            ).format(sch=sch)
+        )
+
+    settings = Settings(
+        database_url=_TEST_DB_URL,  # type: ignore[arg-type]
+        credential_encryption_keys=f'{{"v1":"{_TEST_MASTER_KEY_B64}"}}',  # type: ignore[arg-type]
+        credential_active_key_id="v1",
+        scheduler_enabled=False,
+    )
+    app = create_app(settings)
+    try:
+        with TestClient(app) as client:
+            src_c = client.post(
+                "/api/v1/connections",
+                json=_parse_pg_connection_payload(_TEST_DB_URL, f"MP Src {pg_schema}"),
+            ).json()
+            dst_c = client.post(
+                "/api/v1/connections",
+                json=_parse_pg_connection_payload(_TEST_DB_URL, f"MP Dst {pg_schema}"),
+            ).json()
+            client.post(
+                f"/api/v1/connections/{src_c['id']}/discover",
+                json={"options": {"includeSchemas": [pg_schema]}},
+            )
+            client.post(
+                f"/api/v1/connections/{dst_c['id']}/discover",
+                json={"options": {"includeSchemas": [pg_schema]}},
+            )
+            mp = client.post(
+                "/api/v1/mappings",
+                json={
+                    "name": f"MP Map {pg_schema}",
+                    "sourceConnectionId": src_c["id"],
+                    "sourceObjectKey": f"{pg_schema}.src_mp",
+                    "destinationConnectionId": dst_c["id"],
+                    "destinationObjectKey": f"{pg_schema}.dst_mp",
+                    "rules": [
+                        {
+                            "mappingType": "direct",
+                            "sourceFieldPath": "id",
+                            "destinationFieldPath": "id",
+                            "ordinalPosition": 1,
+                        },
+                        {
+                            "mappingType": "direct",
+                            "sourceFieldPath": "v",
+                            "destinationFieldPath": "v",
+                            "ordinalPosition": 2,
+                        },
+                    ],
+                },
+            ).json()
+            client.post(f"/api/v1/mappings/{mp['id']}/validate")
+            pipe = client.post(
+                "/api/v1/pipelines",
+                json={
+                    "name": f"MP Pipe {pg_schema}",
+                    "sourceConnectionId": src_c["id"],
+                    "sourceObjectKey": f"{pg_schema}.src_mp",
+                    "destinationConnectionId": dst_c["id"],
+                    "destinationObjectKey": f"{pg_schema}.dst_mp",
+                    "mappingId": mp["id"],
+                    "syncMode": "full",
+                    "syncConfig": {"batchSize": 1},
+                    "writeStrategy": "upsert",
+                    "writeConfig": {"conflictKeyFields": ["id"], "commitPerBatch": True},
+                },
+            ).json()
+            client.post(f"/api/v1/pipelines/{pipe['id']}/validate")
+
+        api_dir = Path(__file__).resolve().parents[1]
+        worker1_code = f"""
+import asyncio, json, uuid
+from app.core.config import Settings
+from app.main import create_app
+from app.services.execution.extractors import (
+    ExtractorContext,
+    ExtractorRegistry,
+    MongoSourceExtractor,
+    MysqlSourceExtractor,
+    PostgresSourceExtractor,
+)
+from app.schemas.sync_runs import TriggerRunRequest
+
+class _SlowMidRunExtractor:
+    connector_type = "PostgreSQL"
+    def __init__(self):
+        self.inner = PostgresSourceExtractor()
+    async def extract_batches(self, ctx: ExtractorContext):
+        i = 0
+        async for b in self.inner.extract_batches(ctx):
+            if i == 1:
+                print("BATCH1_COMMITTED:" + ctx.run_id, flush=True)
+                await asyncio.sleep(30)
+            i += 1
+            yield b
+
+async def main():
+    s = Settings(
+        database_url={_TEST_DB_URL!r},
+        credential_encryption_keys={json.dumps({"v1": _TEST_MASTER_KEY_B64})!r},
+        credential_active_key_id="v1",
+        scheduler_enabled=False,
+        scheduler_max_concurrent_executions=2,
+    )
+    app = create_app(
+        s,
+        extractor_registry=ExtractorRegistry(
+            extractors={{
+                "PostgreSQL": _SlowMidRunExtractor(),
+                "MySQL": MysqlSourceExtractor(),
+                "MongoDB": MongoSourceExtractor(),
+            }}
+        ),
+    )
+    await app.state.database_manager.startup()
+    await app.state.sync_run_repository.register_worker_instance(
+        app.state.sync_execution_service._instance_id, host_label="proc1", lease_seconds=60
+    )
+    await app.state.sync_execution_service.trigger_run(
+        {pipe["id"]!r}, TriggerRunRequest(waitForCompletion=False)
+    )
+    await asyncio.sleep(30)
+
+asyncio.run(main())
+"""
+        proc1 = subprocess.Popen(  # noqa: S603
+            [sys.executable, "-c", worker1_code],
+            cwd=str(api_dir),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        run_id = ""
+        try:
+            assert proc1.stdout is not None
+            deadline = time.monotonic() + 15.0
+            while time.monotonic() < deadline:
+                line = proc1.stdout.readline().strip()
+                if line.startswith("BATCH1_COMMITTED:"):
+                    run_id = line.split(":", 1)[1]
+                    break
+            assert run_id, (
+                "Process 1 failed to signal batch1: "
+                f"stderr={proc1.stderr.read() if proc1.stderr else ''}"
+            )
+
+            # Separate Process 2 startup while Process 1 holds valid active lease -> recovers 0!
+            worker2_probe = f"""
+import asyncio
+from app.core.config import Settings
+from app.main import create_app
+
+async def main():
+    s = Settings(
+        database_url={_TEST_DB_URL!r},
+        credential_encryption_keys={json.dumps({"v1": _TEST_MASTER_KEY_B64})!r},
+        credential_active_key_id="v1",
+        scheduler_enabled=False,
+    )
+    app = create_app(s)
+    await app.state.database_manager.startup()
+    rec = await app.state.sync_execution_service.recover_interrupted_runs(wait_for_resumed=True)
+    print("PROC2_RECOVERED:" + str(rec), flush=True)
+    await app.state.database_manager.shutdown()
+
+asyncio.run(main())
+"""
+            p2_probe = subprocess.run(  # noqa: S603
+                [sys.executable, "-c", worker2_probe],
+                cwd=str(api_dir),
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            assert "PROC2_RECOVERED:0" in p2_probe.stdout
+
+            # Abrupt SIGKILL Process 1 -> expire lease -> Process 2 recovers & completes!
+            os.kill(proc1.pid, signal.SIGKILL)
+            proc1.wait(timeout=5)
+            with psycopg.connect(_TEST_DB_URL, autocommit=True) as conn:
+                conn.execute(
+                    "UPDATE sync_runs "
+                    "SET recovery_lease_expires_at = NOW() - INTERVAL '10 seconds' "
+                    "WHERE id = %s",
+                    (run_id,),
+                )
+            p2_takeover = subprocess.run(  # noqa: S603
+                [sys.executable, "-c", worker2_probe],
+                cwd=str(api_dir),
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            assert "PROC2_RECOVERED:1" in p2_takeover.stdout
+
+            with psycopg.connect(_TEST_DB_URL) as conn:
+                row_r = conn.execute(
+                    "SELECT status, rows_inserted + rows_updated FROM sync_runs WHERE id = %s",
+                    (run_id,),
+                ).fetchone()
+                assert row_r == ("completed", 3)
+                assert conn.execute(
+                    sql.SQL("SELECT COUNT(*) FROM {sch}.dst_mp").format(
+                        sch=sql.Identifier(pg_schema)
+                    )
+                ).fetchone() == (3,)
+        finally:
+            if proc1.poll() is None:
+                os.kill(proc1.pid, signal.SIGKILL)
+                proc1.wait(timeout=5)
+    finally:
+        _cleanup_residual_test_runs(_TEST_DB_URL)
+        with psycopg.connect(_TEST_DB_URL, autocommit=True) as conn:
+            conn.execute(f'DROP SCHEMA IF EXISTS "{pg_schema}" CASCADE')
+
+
+@pytest.mark.skipif(not _TEST_DB_URL, reason="DATABRIDGE_TEST_DATABASE_URL is not set.")
+def test_live_postgresql_16_task12_migrations_and_backup_restore(tmp_path: Path) -> None:
+    """Verify concurrent migrations, pg_dump backup, and pg_restore credential decryption."""
+    parsed = urlsplit(_TEST_DB_URL)
+    admin_url = urlunsplit((parsed.scheme, parsed.netloc, "/postgres", parsed.query, ""))
+    tag = uuid.uuid4().hex[:8]
+    db_a = f"db_t12_src_{tag}"
+    db_b = f"db_t12_rst_{tag}"
+    url_a = urlunsplit((parsed.scheme, parsed.netloc, f"/{db_a}", parsed.query, ""))
+    url_b = urlunsplit((parsed.scheme, parsed.netloc, f"/{db_b}", parsed.query, ""))
+    repo_root = Path(__file__).resolve().parents[3]
+    dump_file = tmp_path / f"databridge_t12_{tag}.dump"
+    bash_bin = shutil.which("bash") or "/bin/bash"
+
+    with psycopg.connect(admin_url, autocommit=True) as admin_conn:
+        admin_conn.execute(sql.SQL("CREATE DATABASE {d}").format(d=sql.Identifier(db_a)))
+        admin_conn.execute(sql.SQL("CREATE DATABASE {d}").format(d=sql.Identifier(db_b)))
+
+    try:
+        # 1. Concurrent migrations on empty db_a under MIGRATION_ADVISORY_LOCK_KEY
+        async def _concurrent_migrate() -> None:
+            s = Settings(database_url=url_a)  # type: ignore[arg-type]
+            m1, m2 = DatabaseManager(s), DatabaseManager(s)
+            await asyncio.gather(m1.startup(), m2.startup())
+            try:
+                r1, r2 = MigrationRunner(m1), MigrationRunner(m2)
+                res1, res2 = await asyncio.gather(r1.apply_pending(), r2.apply_pending())
+                assert len(res1) + len(res2) == 12
+                st = await r1.status()
+                assert st.current_version == "0012"
+            finally:
+                await asyncio.gather(m1.shutdown(), m2.shutdown())
+
+        asyncio.run(_concurrent_migrate())
+
+        # 2. Seed tables & metadata (encrypted creds, discovery, mapping, pipeline, run, schedule)
+        with psycopg.connect(url_a, autocommit=True) as conn_a:
+            conn_a.execute("CREATE SCHEMA t12_bk")
+            conn_a.execute("CREATE TABLE t12_bk.s (id INT PRIMARY KEY, v TEXT)")
+            conn_a.execute("CREATE TABLE t12_bk.d (id INT PRIMARY KEY, v TEXT)")
+            conn_a.execute("INSERT INTO t12_bk.s (id, v) VALUES (1, 'ok')")
+
+        app_a = create_app(
+            Settings(
+                database_url=url_a,  # type: ignore[arg-type]
+                credential_encryption_keys=f'{{"v1":"{_TEST_MASTER_KEY_B64}"}}',  # type: ignore[arg-type]
+                credential_active_key_id="v1",
+                scheduler_enabled=False,
+            )
+        )
+        with TestClient(app_a) as client_a:
+            c_src = client_a.post(
+                "/api/v1/connections",
+                json=_parse_pg_connection_payload(url_a, "Backup Src PG"),
+            ).json()
+            c_dst = client_a.post(
+                "/api/v1/connections",
+                json=_parse_pg_connection_payload(url_a, "Backup Dst PG"),
+            ).json()
+            client_a.post(
+                f"/api/v1/connections/{c_src['id']}/discover",
+                json={"options": {"includeSchemas": ["t12_bk"]}},
+            )
+            client_a.post(
+                f"/api/v1/connections/{c_dst['id']}/discover",
+                json={"options": {"includeSchemas": ["t12_bk"]}},
+            )
+            mp = client_a.post(
+                "/api/v1/mappings",
+                json={
+                    "name": "Backup Map",
+                    "sourceConnectionId": c_src["id"],
+                    "sourceObjectKey": "t12_bk.s",
+                    "destinationConnectionId": c_dst["id"],
+                    "destinationObjectKey": "t12_bk.d",
+                    "rules": [
+                        {
+                            "mappingType": "direct",
+                            "sourceFieldPath": "id",
+                            "destinationFieldPath": "id",
+                            "ordinalPosition": 1,
+                        },
+                        {
+                            "mappingType": "direct",
+                            "sourceFieldPath": "v",
+                            "destinationFieldPath": "v",
+                            "ordinalPosition": 2,
+                        },
+                    ],
+                },
+            ).json()
+            client_a.post(f"/api/v1/mappings/{mp['id']}/validate")
+            pipe = client_a.post(
+                "/api/v1/pipelines",
+                json={
+                    "name": "Backup Pipe",
+                    "sourceConnectionId": c_src["id"],
+                    "sourceObjectKey": "t12_bk.s",
+                    "destinationConnectionId": c_dst["id"],
+                    "destinationObjectKey": "t12_bk.d",
+                    "mappingId": mp["id"],
+                    "syncMode": "full",
+                    "syncConfig": {"batchSize": 10},
+                    "writeStrategy": "upsert",
+                    "writeConfig": {"conflictKeyFields": ["id"]},
+                },
+            ).json()
+            client_a.post(f"/api/v1/pipelines/{pipe['id']}/validate")
+            run1 = client_a.post(
+                f"/api/v1/pipelines/{pipe['id']}/runs",
+                json={"waitForCompletion": True},
+            ).json()
+            assert run1["status"] == "completed"
+            client_a.post(
+                f"/api/v1/pipelines/{pipe['id']}/schedule",
+                json={
+                    "scheduleType": "interval",
+                    "intervalValue": 5,
+                    "intervalUnit": "minutes",
+                    "timezone": "UTC",
+                    "isEnabled": True,
+                },
+            )
+
+        # 3. Backup metadata using repository script, then restore into db_b safely
+        subprocess.run(  # noqa: S603
+            [bash_bin, str(repo_root / "scripts" / "backup_metadata.sh"), str(dump_file)],
+            env={**os.environ, "DATABASE_URL": url_a},
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        subprocess.run(  # noqa: S603
+            [
+                bash_bin,
+                str(repo_root / "scripts" / "restore_metadata.sh"),
+                str(dump_file),
+                "--yes-restore",
+            ],
+            env={**os.environ, "DATABASE_URL": url_b, "SCHEDULER_ENABLED": "false"},
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+
+        # 4. Boot API against restored db_b with SCHEDULER_ENABLED=false & verify decryption!
+        app_b = create_app(
+            Settings(
+                database_url=url_b,  # type: ignore[arg-type]
+                credential_encryption_keys=f'{{"v1":"{_TEST_MASTER_KEY_B64}"}}',  # type: ignore[arg-type]
+                credential_active_key_id="v1",
+                scheduler_enabled=False,
+            )
+        )
+        with TestClient(app_b) as client_b:
+            assert client_b.get(f"/api/v1/pipelines/{pipe['id']}").status_code == 200
+            assert client_b.get(f"/api/v1/runs/{run1['id']}/logs").json()["total"] >= 1
+            assert client_b.get(f"/api/v1/pipelines/{pipe['id']}/schedule").status_code == 200
+            # Verify restored credentials decrypt cleanly and connect to external target
+            test_saved = client_b.post(f"/api/v1/connections/{c_src['id']}/test")
+            assert test_saved.status_code == 200
+            assert test_saved.json()["status"] == "connected"
+    finally:
+        dump_file.unlink(missing_ok=True)
+        with psycopg.connect(admin_url, autocommit=True) as admin_conn:
+            admin_conn.execute(
+                "SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
+                "WHERE datname IN (%s, %s) AND pid <> pg_backend_pid()",
+                (db_a, db_b),
+            )
+            admin_conn.execute(
+                sql.SQL("DROP DATABASE IF EXISTS {d}").format(d=sql.Identifier(db_a))
+            )
+            admin_conn.execute(
+                sql.SQL("DROP DATABASE IF EXISTS {d}").format(d=sql.Identifier(db_b))
+            )
+
+
+@pytest.mark.skipif(not _TEST_DB_URL, reason="DATABRIDGE_TEST_DATABASE_URL is not set.")
+def test_live_postgresql_16_task12_restore_safety_and_startup_isolation(tmp_path: Path) -> None:
+    """Verify restore blocks live DBs, halts restored running/pending runs, and prevents writes."""
+    parsed = urlsplit(_TEST_DB_URL)
+    admin_url = urlunsplit((parsed.scheme, parsed.netloc, "/postgres", parsed.query, ""))
+    tag = uuid.uuid4().hex[:8]
+    db_src = f"db_t12_rs_a_{tag}"
+    db_dst = f"db_t12_rs_b_{tag}"
+    url_src = urlunsplit((parsed.scheme, parsed.netloc, f"/{db_src}", parsed.query, ""))
+    url_dst = urlunsplit((parsed.scheme, parsed.netloc, f"/{db_dst}", parsed.query, ""))
+    repo_root = Path(__file__).resolve().parents[3]
+    dump_file = tmp_path / f"databridge_rs_{tag}.dump"
+    bash_bin = shutil.which("bash") or "/bin/bash"
+
+    with psycopg.connect(admin_url, autocommit=True) as admin_conn:
+        admin_conn.execute(sql.SQL("CREATE DATABASE {d}").format(d=sql.Identifier(db_src)))
+        admin_conn.execute(sql.SQL("CREATE DATABASE {d}").format(d=sql.Identifier(db_dst)))
+
+    try:
+        _apply_all_migrations(url_src)
+        with psycopg.connect(url_src, autocommit=True) as conn:
+            conn.execute(
+                "CREATE SCHEMA t12_rs;"
+                "CREATE TABLE t12_rs.s (id INT PRIMARY KEY, v TEXT);"
+                "CREATE TABLE t12_rs.d (id INT PRIMARY KEY, v TEXT);"
+                "INSERT INTO t12_rs.s VALUES (1, 'row1'), (2, 'row2');"
+            )
+
+        app_a = create_app(
+            Settings(
+                database_url=url_src,  # type: ignore[arg-type]
+                credential_encryption_keys=f'{{"v1":"{_TEST_MASTER_KEY_B64}"}}',  # type: ignore[arg-type]
+                credential_active_key_id="v1",
+                scheduler_enabled=False,
+            )
+        )
+        with TestClient(app_a) as client_a:
+            c_src = client_a.post(
+                "/api/v1/connections",
+                json=_parse_pg_connection_payload(url_src, "RS Src PG"),
+            ).json()
+            c_dst = client_a.post(
+                "/api/v1/connections",
+                json=_parse_pg_connection_payload(url_src, "RS Dst PG"),
+            ).json()
+            client_a.post(
+                f"/api/v1/connections/{c_src['id']}/discover",
+                json={"options": {"includeSchemas": ["t12_rs"]}},
+            )
+            client_a.post(
+                f"/api/v1/connections/{c_dst['id']}/discover",
+                json={"options": {"includeSchemas": ["t12_rs"]}},
+            )
+            mp = client_a.post(
+                "/api/v1/mappings",
+                json={
+                    "name": "RS Map",
+                    "sourceConnectionId": c_src["id"],
+                    "sourceObjectKey": "t12_rs.s",
+                    "destinationConnectionId": c_dst["id"],
+                    "destinationObjectKey": "t12_rs.d",
+                    "rules": [
+                        {
+                            "mappingType": "direct",
+                            "sourceFieldPath": "id",
+                            "destinationFieldPath": "id",
+                            "ordinalPosition": 1,
+                        },
+                        {
+                            "mappingType": "direct",
+                            "sourceFieldPath": "v",
+                            "destinationFieldPath": "v",
+                            "ordinalPosition": 2,
+                        },
+                    ],
+                },
+            ).json()
+            client_a.post(f"/api/v1/mappings/{mp['id']}/validate")
+            pipe = client_a.post(
+                "/api/v1/pipelines",
+                json={
+                    "name": "RS Pipe",
+                    "sourceConnectionId": c_src["id"],
+                    "sourceObjectKey": "t12_rs.s",
+                    "destinationConnectionId": c_dst["id"],
+                    "destinationObjectKey": "t12_rs.d",
+                    "mappingId": mp["id"],
+                    "syncMode": "full",
+                    "syncConfig": {"batchSize": 1},
+                    "writeStrategy": "upsert",
+                    "writeConfig": {"conflictKeyFields": ["id"], "commitPerBatch": True},
+                },
+            ).json()
+            client_a.post(f"/api/v1/pipelines/{pipe['id']}/validate")
+            run_done = client_a.post(
+                f"/api/v1/pipelines/{pipe['id']}/runs",
+                json={"waitForCompletion": True},
+            ).json()
+            assert run_done["status"] == "completed"
+            client_a.post(
+                f"/api/v1/pipelines/{pipe['id']}/schedule",
+                json={
+                    "scheduleType": "interval",
+                    "intervalValue": 1,
+                    "intervalUnit": "minutes",
+                    "timezone": "UTC",
+                    "isEnabled": True,
+                },
+            )
+
+            pipe2 = client_a.post(
+                "/api/v1/pipelines",
+                json={
+                    "name": "RS Pipe Pending",
+                    "sourceConnectionId": c_src["id"],
+                    "sourceObjectKey": "t12_rs.s",
+                    "destinationConnectionId": c_dst["id"],
+                    "destinationObjectKey": "t12_rs.d",
+                    "mappingId": mp["id"],
+                    "syncMode": "full",
+                    "syncConfig": {"batchSize": 1},
+                    "writeStrategy": "upsert",
+                    "writeConfig": {"conflictKeyFields": ["id"], "commitPerBatch": True},
+                },
+            ).json()
+            client_a.post(f"/api/v1/pipelines/{pipe2['id']}/validate")
+
+        # Simulate interrupted live state captured in backup (pending + running w/ in-flight cp)
+        running_id = str(uuid.uuid4())
+        pending_id = str(uuid.uuid4())
+        job_id = str(uuid.uuid4())
+        with psycopg.connect(url_src, autocommit=True) as conn:
+            conn.execute("TRUNCATE TABLE t12_rs.d;")
+            conn.execute("INSERT INTO t12_rs.d VALUES (1, 'row1');")
+            snap = conn.execute(
+                "SELECT execution_snapshot FROM sync_runs WHERE id = %s",
+                (run_done["id"],),
+            ).fetchone()
+            assert snap is not None
+            snap_json = json.dumps(snap[0])
+            for rid, pid, st in (
+                (running_id, pipe["id"], "running"),
+                (pending_id, pipe2["id"], "pending"),
+            ):
+                conn.execute(
+                    """
+                    INSERT INTO sync_runs (
+                        id, pipeline_id, pipeline_version, mapping_id, mapping_version,
+                        trigger_type, sync_mode, write_strategy,
+                        source_connection_id, source_object_key,
+                        destination_connection_id, destination_object_key,
+                        execution_snapshot, status, rows_extracted, rows_transformed,
+                        rows_inserted, batches_completed, started_at
+                    )
+                    VALUES (
+                        %s, %s, 1, %s, 1,
+                        'manual', 'full', 'upsert',
+                        %s, 't12_rs.s',
+                        %s, 't12_rs.d',
+                        %s::jsonb, %s, 1, 1, 1, 1, NOW()
+                    )
+                    """,
+                    (rid, pid, mp["id"], c_src["id"], c_dst["id"], snap_json, st),
+                )
+            fp_row = conn.execute(
+                "SELECT snapshot_fingerprint FROM sync_checkpoints WHERE run_id = %s LIMIT 1",
+                (run_done["id"],),
+            ).fetchone()
+            assert fp_row is not None
+            fp_val = str(fp_row[0])
+            import hashlib
+
+            k1_hash = hashlib.sha256(f"k1_{running_id}".encode()).hexdigest()
+            k2_hash = hashlib.sha256(f"k2_{running_id}".encode()).hexdigest()
+            conn.execute(
+                """
+                INSERT INTO sync_checkpoints (
+                    id, run_id, pipeline_id, sequence_no, idempotency_key,
+                    checkpoint_state, source_boundary, snapshot_fingerprint,
+                    rows_extracted, rows_transformed, rows_inserted, write_outcome,
+                    idempotency_strategy, committed_at
+                )
+                VALUES (
+                    %s, %s, %s, 1, %s,
+                    'committed', '{"lastSeenPk":{"id":1}}'::jsonb, %s,
+                    1, 1, 1, 'committed', 'pg_upsert_conflict_key', NOW()
+                )
+                """,
+                (str(uuid.uuid4()), running_id, pipe["id"], k1_hash, fp_val),
+            )
+            conn.execute(
+                """
+                INSERT INTO sync_checkpoints (
+                    id, run_id, pipeline_id, sequence_no, idempotency_key,
+                    checkpoint_state, source_boundary, snapshot_fingerprint,
+                    rows_extracted, rows_transformed, rows_inserted, write_outcome,
+                    idempotency_strategy
+                )
+                VALUES (
+                    %s, %s, %s, 2, %s,
+                    'processing', '{"lastSeenPk":{"id":2}}'::jsonb, %s,
+                    1, 1, 0, 'in_flight', 'pg_upsert_conflict_key'
+                )
+                """,
+                (str(uuid.uuid4()), running_id, pipe["id"], k2_hash, fp_val),
+            )
+            sched_row = conn.execute(
+                "SELECT id FROM pipeline_schedules WHERE pipeline_id = %s",
+                (pipe["id"],),
+            ).fetchone()
+            assert sched_row is not None
+            conn.execute(
+                """
+                INSERT INTO scheduled_execution_jobs (
+                    id, schedule_id, pipeline_id, schedule_version,
+                    scheduled_for, occurrence_key, job_status
+                )
+                VALUES (%s, %s, %s, 1, NOW(), %s, 'pending')
+                """,
+                (job_id, str(sched_row[0]), pipe["id"], f"occ_{job_id}"),
+            )
+
+        # Backup metadata archive cleanly and ensure encryption secret isn't embedded in dump text
+        subprocess.run(  # noqa: S603
+            [bash_bin, str(repo_root / "scripts" / "backup_metadata.sh"), str(dump_file)],
+            env={**os.environ, "DATABASE_URL": url_src},
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        assert _TEST_MASTER_KEY_B64.encode() not in dump_file.read_bytes()
+
+        # 1. Safety refusals: SCHEDULER_ENABLED=true OR active DB connection/worker blocks restore
+        bad_sched = subprocess.run(  # noqa: S603
+            [
+                bash_bin,
+                str(repo_root / "scripts" / "restore_metadata.sh"),
+                str(dump_file),
+                "--yes-restore",
+            ],
+            env={**os.environ, "DATABASE_URL": url_dst, "SCHEDULER_ENABLED": "true"},
+            capture_output=True,
+            text=True,
+        )
+        assert bad_sched.returncode != 0
+
+        # Open active session on db_src -> restore_metadata.sh MUST refuse to overwrite active DB
+        with psycopg.connect(url_src) as active_conn:
+            assert active_conn.execute("SELECT 1").fetchone() == (1,)
+            bad_active = subprocess.run(  # noqa: S603
+                [
+                    bash_bin,
+                    str(repo_root / "scripts" / "restore_metadata.sh"),
+                    str(dump_file),
+                    "--yes-restore",
+                ],
+                env={**os.environ, "DATABASE_URL": url_src, "SCHEDULER_ENABLED": "false"},
+                capture_output=True,
+                text=True,
+            )
+            assert bad_active.returncode != 0
+            assert "ACTIVE_DB_SESSIONS" in bad_active.stderr
+
+        # 2. Clean restore into stopped db_dst -> restored running/pending halted safely
+        subprocess.run(  # noqa: S603
+            [
+                bash_bin,
+                str(repo_root / "scripts" / "restore_metadata.sh"),
+                str(dump_file),
+                "--yes-restore",
+            ],
+            env={**os.environ, "DATABASE_URL": url_dst, "SCHEDULER_ENABLED": "false"},
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+
+        # Even booting with auto_recovery=False and then with auto_recovery=True+scheduler=True
+        # MUST NOT auto-execute restored running/pending records!
+        for auto_rec, sched_on in ((False, False), (True, True)):
+            app_verify = create_app(
+                Settings(
+                    database_url=url_dst,  # type: ignore[arg-type]
+                    credential_encryption_keys=f'{{"v1":"{_TEST_MASTER_KEY_B64}"}}',  # type: ignore[arg-type]
+                    credential_active_key_id="v1",
+                    scheduler_enabled=sched_on,
+                    execution_auto_recovery_on_startup=auto_rec,
+                )
+            )
+            with TestClient(app_verify) as client_v:
+                r1 = client_v.get(f"/api/v1/runs/{running_id}").json()
+                r2 = client_v.get(f"/api/v1/runs/{pending_id}").json()
+                assert r1["status"] == "intervention_required"
+                assert r2["status"] == "intervention_required"
+                assert r1["error"]["code"] == "RESTORE_INTERVENTION_REQUIRED"
+                if auto_rec and sched_on:
+                    import time as _t
+
+                    _t.sleep(0.5)
+                # Destination row 2 MUST remain unwritten without explicit operator authorization!
+                with psycopg.connect(url_src) as conn:
+                    assert conn.execute("SELECT COUNT(*) FROM t12_rs.d").fetchone() == (1,)
+                with psycopg.connect(url_dst) as conn:
+                    assert conn.execute(
+                        "SELECT checkpoint_state, write_outcome FROM sync_checkpoints "
+                        "WHERE run_id = %s AND sequence_no = 2",
+                        (running_id,),
+                    ).fetchone() == ("ambiguous", "ambiguous")
+                    assert conn.execute(
+                        "SELECT job_status, reason_code FROM scheduled_execution_jobs "
+                        "WHERE id = %s",
+                        (job_id,),
+                    ).fetchone() == ("cancelled", "RESTORE_SAFETY_CANCELLED")
+
+        # Wrong keyring fails cleanly; correct keyring decrypts + explicit operator resume writes!
+        import base64
+
+        wrong_key = base64.b64encode(b"9" * 32).decode()
+        app_wrong = create_app(
+            Settings(
+                database_url=url_dst,  # type: ignore[arg-type]
+                credential_encryption_keys=f'{{"v1":"{wrong_key}"}}',  # type: ignore[arg-type]
+                credential_active_key_id="v1",
+                scheduler_enabled=False,
+                execution_auto_recovery_on_startup=False,
+            )
+        )
+        with TestClient(app_wrong) as client_w:
+            bad_test = client_w.post(f"/api/v1/connections/{c_src['id']}/test")
+            assert bad_test.status_code >= 400
+            assert _TEST_MASTER_KEY_B64 not in bad_test.text
+
+        app_op = create_app(
+            Settings(
+                database_url=url_dst,  # type: ignore[arg-type]
+                credential_encryption_keys=f'{{"v1":"{_TEST_MASTER_KEY_B64}"}}',  # type: ignore[arg-type]
+                credential_active_key_id="v1",
+                scheduler_enabled=False,
+                execution_auto_recovery_on_startup=False,
+            )
+        )
+        with TestClient(app_op) as client_op:
+            assert client_op.post(f"/api/v1/connections/{c_src['id']}/test").json()["status"] == (
+                "connected"
+            )
+            resumed = client_op.post(
+                f"/api/v1/runs/{running_id}/recover",
+                json={"action": "resume", "actor": "release-op", "waitForCompletion": True},
+            )
+            assert resumed.status_code == 202
+            assert resumed.json()["status"] == "completed"
+            with psycopg.connect(url_src) as conn:
+                assert conn.execute("SELECT COUNT(*) FROM t12_rs.d").fetchone() == (2,)
+    finally:
+        dump_file.unlink(missing_ok=True)
+        with psycopg.connect(admin_url, autocommit=True) as admin_conn:
+            admin_conn.execute(
+                "SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
+                "WHERE datname IN (%s, %s) AND pid <> pg_backend_pid()",
+                (db_src, db_dst),
+            )
+            admin_conn.execute(
+                sql.SQL("DROP DATABASE IF EXISTS {d}").format(d=sql.Identifier(db_src))
+            )
+            admin_conn.execute(
+                sql.SQL("DROP DATABASE IF EXISTS {d}").format(d=sql.Identifier(db_dst))
+            )
+
+
+@pytest.mark.skipif(not _TEST_DB_URL, reason="DATABRIDGE_TEST_DATABASE_URL is not set.")
+def test_live_postgresql_16_task12_retention_protects_intervention_required() -> None:
+    """Verify log retention protects intervention_required and active runs while staying bounded."""
+    _apply_all_migrations(_TEST_DB_URL)
+    pg_schema = f"t12_ret_{uuid.uuid4().hex[:8]}"
+    with psycopg.connect(_TEST_DB_URL, autocommit=True) as conn:
+        conn.execute(
+            sql.SQL(
+                "CREATE SCHEMA {sch}; CREATE TABLE {sch}.t (id INT PRIMARY KEY, v TEXT);"
+            ).format(sch=sql.Identifier(pg_schema))
+        )
+
+    app = create_app(
+        Settings(
+            database_url=_TEST_DB_URL,  # type: ignore[arg-type]
+            credential_encryption_keys=f'{{"v1":"{_TEST_MASTER_KEY_B64}"}}',  # type: ignore[arg-type]
+            credential_active_key_id="v1",
+            scheduler_enabled=False,
+        )
+    )
+    run_ids: list[str] = []
+    try:
+        with TestClient(app) as client:
+            c1 = client.post(
+                "/api/v1/connections",
+                json=_parse_pg_connection_payload(_TEST_DB_URL, f"Ret Src {pg_schema}"),
+            ).json()
+            c2 = client.post(
+                "/api/v1/connections",
+                json=_parse_pg_connection_payload(_TEST_DB_URL, f"Ret Dst {pg_schema}"),
+            ).json()
+            client.post(
+                f"/api/v1/connections/{c1['id']}/discover",
+                json={"options": {"includeSchemas": [pg_schema]}},
+            )
+            client.post(
+                f"/api/v1/connections/{c2['id']}/discover",
+                json={"options": {"includeSchemas": [pg_schema]}},
+            )
+            mp = client.post(
+                "/api/v1/mappings",
+                json={
+                    "name": f"Ret Map {pg_schema}",
+                    "sourceConnectionId": c1["id"],
+                    "sourceObjectKey": f"{pg_schema}.t",
+                    "destinationConnectionId": c2["id"],
+                    "destinationObjectKey": f"{pg_schema}.t",
+                    "rules": [
+                        {
+                            "mappingType": "direct",
+                            "sourceFieldPath": "id",
+                            "destinationFieldPath": "id",
+                            "ordinalPosition": 1,
+                        }
+                    ],
+                },
+            ).json()
+            client.post(f"/api/v1/mappings/{mp['id']}/validate")
+            pipe = client.post(
+                "/api/v1/pipelines",
+                json={
+                    "name": f"Ret Pipe {pg_schema}",
+                    "sourceConnectionId": c1["id"],
+                    "sourceObjectKey": f"{pg_schema}.t",
+                    "destinationConnectionId": c2["id"],
+                    "destinationObjectKey": f"{pg_schema}.t",
+                    "mappingId": mp["id"],
+                    "syncMode": "full",
+                    "syncConfig": {"batchSize": 10},
+                    "writeStrategy": "upsert",
+                    "writeConfig": {"conflictKeyFields": ["id"]},
+                },
+            ).json()
+            client.post(f"/api/v1/pipelines/{pipe['id']}/validate")
+            seed = client.post(
+                f"/api/v1/pipelines/{pipe['id']}/runs",
+                json={"waitForCompletion": True},
+            ).json()
+            run_done = seed["id"]
+            run_interv = str(uuid.uuid4())
+            run_active = str(uuid.uuid4())
+            run_ids.extend([run_done, run_interv, run_active])
+
+            with psycopg.connect(_TEST_DB_URL, autocommit=True) as conn:
+                snap = conn.execute(
+                    "SELECT execution_snapshot FROM sync_runs WHERE id = %s",
+                    (run_done,),
+                ).fetchone()
+                assert snap is not None
+                snap_json = json.dumps(snap[0])
+                conn.execute("DELETE FROM sync_execution_logs WHERE run_id = %s", (run_done,))
+                conn.execute(
+                    "DELETE FROM sync_execution_logs WHERE event_at < NOW() - INTERVAL '25 days'"
+                )
+                for rid, st in ((run_interv, "intervention_required"), (run_active, "running")):
+                    conn.execute(
+                        """
+                        INSERT INTO sync_runs (
+                            id, pipeline_id, pipeline_version, mapping_id, mapping_version,
+                            trigger_type, sync_mode, write_strategy,
+                            source_connection_id, source_object_key,
+                            destination_connection_id, destination_object_key,
+                            execution_snapshot, status, started_at
+                        )
+                        VALUES (
+                            %s, %s, 1, %s, 1,
+                            'manual', 'full', 'upsert',
+                            %s, %s, %s, %s,
+                            %s::jsonb, %s, NOW()
+                        )
+                        """,
+                        (
+                            rid,
+                            pipe["id"],
+                            mp["id"],
+                            c1["id"],
+                            f"{pg_schema}.t",
+                            c2["id"],
+                            f"{pg_schema}.t",
+                            snap_json,
+                            st,
+                        ),
+                    )
+                for rid, count in ((run_done, 120), (run_interv, 3), (run_active, 2)):
+                    for seq in range(1, count + 1):
+                        conn.execute(
+                            """
+                            INSERT INTO sync_execution_logs (
+                                id, run_id, pipeline_id, sequence_no, severity,
+                                event_code, phase, message, context, event_at
+                            )
+                            VALUES (
+                                %s, %s, %s, %s, 'ERROR',
+                                'TEST_EVENT', 'write', 'Aged diagnostic', '{}'::jsonb,
+                                NOW() - INTERVAL '45 days'
+                            )
+                            """,
+                            (str(uuid.uuid4()), rid, pipe["id"], seq),
+                        )
+
+            dry = client.post(
+                "/api/v1/monitoring/logs/retention",
+                json={"retentionDays": 30, "dryRun": True, "batchLimit": 100},
+            ).json()
+            assert dry["eligibleCount"] == 120
+            assert dry["deletedCount"] == 0
+            assert dry["activeRunsProtected"] >= 2
+
+            batch1 = client.post(
+                "/api/v1/monitoring/logs/retention",
+                json={"retentionDays": 30, "dryRun": False, "batchLimit": 100},
+            ).json()
+            assert batch1["deletedCount"] == 100
+            assert batch1["activeRunsProtected"] >= 2
+
+            batch2 = client.post(
+                "/api/v1/monitoring/logs/retention",
+                json={"retentionDays": 30, "dryRun": False, "batchLimit": 100},
+            ).json()
+            assert batch2["deletedCount"] == 20
+
+            with psycopg.connect(_TEST_DB_URL) as conn:
+                assert conn.execute(
+                    "SELECT COUNT(*) FROM sync_execution_logs WHERE run_id = %s",
+                    (run_done,),
+                ).fetchone() == (0,)
+                assert conn.execute(
+                    "SELECT COUNT(*) FROM sync_execution_logs WHERE run_id = %s",
+                    (run_interv,),
+                ).fetchone() == (3,)
+                assert conn.execute(
+                    "SELECT COUNT(*) FROM sync_execution_logs WHERE run_id = %s",
+                    (run_active,),
+                ).fetchone() == (2,)
+    finally:
+        with psycopg.connect(_TEST_DB_URL, autocommit=True) as conn:
+            for rid in run_ids:
+                conn.execute("DELETE FROM sync_execution_logs WHERE run_id = %s", (rid,))
+                conn.execute("DELETE FROM sync_runs WHERE id = %s", (rid,))
+            conn.execute(f'DROP SCHEMA IF EXISTS "{pg_schema}" CASCADE')
+        _cleanup_residual_test_runs(_TEST_DB_URL)
+
+
+@pytest.mark.skipif(not _TEST_DB_URL, reason="DATABRIDGE_TEST_DATABASE_URL is not set.")
+def test_live_postgresql_16_task12_write_inflight_renewal_and_singletx_rollback() -> None:
+    """Verify lease renewal during slow writes, in-flight ambiguity fence, & single-TX rollback."""
+    _apply_all_migrations(_TEST_DB_URL)
+    pg_schema = f"t12_wr_{uuid.uuid4().hex[:8]}"
+    with psycopg.connect(_TEST_DB_URL, autocommit=True) as conn:
+        conn.execute(
+            sql.SQL(
+                """
+                CREATE SCHEMA {sch};
+                CREATE TABLE {sch}.src (id INT PRIMARY KEY, v TEXT NOT NULL);
+                CREATE TABLE {sch}.dst (id INT PRIMARY KEY, v TEXT NOT NULL);
+                INSERT INTO {sch}.src VALUES (1, 'a'), (2, 'b');
+                """
+            ).format(sch=sql.Identifier(pg_schema))
+        )
+
+    from contextlib import asynccontextmanager
+
+    from app.services.execution.writers import (
+        DestinationWriterRegistry,
+        DestinationWriteSession,
+        MongoDestinationWriter,
+        MysqlDestinationWriter,
+        PostgresDestinationWriter,
+        WriterContext,
+    )
+
+    write_mode = {"mode": "slow_renew"}
+    real_pg_writer = PostgresDestinationWriter()
+
+    class _ControlledSession(DestinationWriteSession):
+        def __init__(self, inner: DestinationWriteSession, run_id: str) -> None:
+            self._inner = inner
+            self._run_id = run_id
+            self._batch = 0
+
+        async def write_batch(self, rows: list[dict[str, Any]]) -> Any:
+            self._batch += 1
+            mode = write_mode["mode"]
+            if mode == "slow_renew":
+                await asyncio.sleep(2.3)
+                return await self._inner.write_batch(rows)
+            if mode == "expire_during_inflight" and self._batch == 1:
+                with psycopg.connect(_TEST_DB_URL, autocommit=True) as conn:
+                    conn.execute(
+                        "UPDATE sync_runs SET recovery_lease_expires_at = NOW() - INTERVAL '10s' "
+                        "WHERE id = %s",
+                        (self._run_id,),
+                    )
+                return await self._inner.write_batch(rows)
+            if mode == "expire_before_singletx_commit" and self._batch == 2:
+                res = await self._inner.write_batch(rows)
+                with psycopg.connect(_TEST_DB_URL, autocommit=True) as conn:
+                    conn.execute(
+                        "UPDATE sync_runs SET recovery_lease_expires_at = NOW() - INTERVAL '10s' "
+                        "WHERE id = %s",
+                        (self._run_id,),
+                    )
+                await asyncio.sleep(0.05)
+                return res
+            return await self._inner.write_batch(rows)
+
+    class _ControlledPgWriter(PostgresDestinationWriter):
+        @asynccontextmanager
+        async def open_session(self, ctx: WriterContext) -> AsyncIterator[DestinationWriteSession]:
+            async with real_pg_writer.open_session(ctx) as inner:
+                yield _ControlledSession(inner, ctx.run_id)
+
+    app = create_app(
+        Settings(
+            database_url=_TEST_DB_URL,  # type: ignore[arg-type]
+            credential_encryption_keys=f'{{"v1":"{_TEST_MASTER_KEY_B64}"}}',  # type: ignore[arg-type]
+            credential_active_key_id="v1",
+            scheduler_enabled=False,
+        ),
+        writer_registry=DestinationWriterRegistry(
+            writers={
+                "PostgreSQL": _ControlledPgWriter(),
+                "MySQL": MysqlDestinationWriter(),
+                "MongoDB": MongoDestinationWriter(),
+            }
+        ),
+    )
+    app.state.sync_execution_service._active_lease_seconds = 2
+    app.state.sync_execution_service._lease_renewal_interval_seconds = 0.35
+
+    try:
+        with TestClient(app) as client:
+            assert client.portal is not None
+            c1 = client.post(
+                "/api/v1/connections",
+                json=_parse_pg_connection_payload(_TEST_DB_URL, f"Wr Src {pg_schema}"),
+            ).json()
+            c2 = client.post(
+                "/api/v1/connections",
+                json=_parse_pg_connection_payload(_TEST_DB_URL, f"Wr Dst {pg_schema}"),
+            ).json()
+            client.post(
+                f"/api/v1/connections/{c1['id']}/discover",
+                json={"options": {"includeSchemas": [pg_schema]}},
+            )
+            client.post(
+                f"/api/v1/connections/{c2['id']}/discover",
+                json={"options": {"includeSchemas": [pg_schema]}},
+            )
+            mp = client.post(
+                "/api/v1/mappings",
+                json={
+                    "name": f"Wr Map {pg_schema}",
+                    "sourceConnectionId": c1["id"],
+                    "sourceObjectKey": f"{pg_schema}.src",
+                    "destinationConnectionId": c2["id"],
+                    "destinationObjectKey": f"{pg_schema}.dst",
+                    "rules": [
+                        {
+                            "mappingType": "direct",
+                            "sourceFieldPath": "id",
+                            "destinationFieldPath": "id",
+                            "ordinalPosition": 1,
+                        },
+                        {
+                            "mappingType": "direct",
+                            "sourceFieldPath": "v",
+                            "destinationFieldPath": "v",
+                            "ordinalPosition": 2,
+                        },
+                    ],
+                },
+            ).json()
+            client.post(f"/api/v1/mappings/{mp['id']}/validate")
+            pipe_batch = client.post(
+                "/api/v1/pipelines",
+                json={
+                    "name": f"Wr Batch {pg_schema}",
+                    "sourceConnectionId": c1["id"],
+                    "sourceObjectKey": f"{pg_schema}.src",
+                    "destinationConnectionId": c2["id"],
+                    "destinationObjectKey": f"{pg_schema}.dst",
+                    "mappingId": mp["id"],
+                    "syncMode": "full",
+                    "syncConfig": {"batchSize": 1},
+                    "writeStrategy": "upsert",
+                    "writeConfig": {"conflictKeyFields": ["id"], "commitPerBatch": True},
+                },
+            ).json()
+            client.post(f"/api/v1/pipelines/{pipe_batch['id']}/validate")
+
+            # A. Slow write > lease TTL succeeds via independent _lease_renewal_loop
+            write_mode["mode"] = "slow_renew"
+            r_slow = client.post(
+                f"/api/v1/pipelines/{pipe_batch['id']}/runs",
+                json={"waitForCompletion": True},
+            ).json()
+            assert r_slow["status"] == "completed"
+            assert r_slow["counters"]["rowsInserted"] == 2
+
+            # B. Lease expires during batch #1 write: stale worker stops before batch #2,
+            # does not commit cp #1, and recovery flags ambiguous -> intervention_required!
+            with psycopg.connect(_TEST_DB_URL, autocommit=True) as conn:
+                conn.execute(f'TRUNCATE TABLE "{pg_schema}".dst')
+            write_mode["mode"] = "expire_during_inflight"
+            r_amb = client.post(
+                f"/api/v1/pipelines/{pipe_batch['id']}/runs",
+                json={"waitForCompletion": True},
+            ).json()
+            assert r_amb["status"] == "running"
+            assert r_amb["counters"]["batchesCompleted"] == 0
+
+            async def _recover_amb() -> int:
+                return await app.state.sync_execution_service.recover_interrupted_runs()
+
+            assert client.portal.call(_recover_amb) == 1
+            r_amb_after = client.get(f"/api/v1/runs/{r_amb['id']}").json()
+            assert r_amb_after["status"] == "intervention_required"
+            assert r_amb_after["error"]["code"] == "AMBIGUOUS_WRITE_OUTCOME"
+
+            # C. Single-transaction mode (commitPerBatch=False) rolls back if lease expired!
+            pipe_tx = client.post(
+                "/api/v1/pipelines",
+                json={
+                    "name": f"Wr Tx {pg_schema}",
+                    "sourceConnectionId": c1["id"],
+                    "sourceObjectKey": f"{pg_schema}.src",
+                    "destinationConnectionId": c2["id"],
+                    "destinationObjectKey": f"{pg_schema}.dst",
+                    "mappingId": mp["id"],
+                    "syncMode": "full",
+                    "syncConfig": {"batchSize": 1},
+                    "writeStrategy": "upsert",
+                    "writeConfig": {"conflictKeyFields": ["id"], "commitPerBatch": False},
+                },
+            ).json()
+            client.post(f"/api/v1/pipelines/{pipe_tx['id']}/validate")
+            with psycopg.connect(_TEST_DB_URL, autocommit=True) as conn:
+                conn.execute(f'TRUNCATE TABLE "{pg_schema}".dst')
+            write_mode["mode"] = "expire_before_singletx_commit"
+            r_tx = client.post(
+                f"/api/v1/pipelines/{pipe_tx['id']}/runs",
+                json={"waitForCompletion": True},
+            ).json()
+            assert r_tx["status"] == "running"
+            with psycopg.connect(_TEST_DB_URL) as conn:
+                assert conn.execute(
+                    sql.SQL("SELECT COUNT(*) FROM {sch}.dst").format(sch=sql.Identifier(pg_schema))
+                ).fetchone() == (0,)
+    finally:
+        _cleanup_residual_test_runs(_TEST_DB_URL)
+        with psycopg.connect(_TEST_DB_URL, autocommit=True) as conn:
+            conn.execute(f'DROP SCHEMA IF EXISTS "{pg_schema}" CASCADE')
+
+
+@pytest.mark.skipif(not _TEST_DB_URL, reason="DATABRIDGE_TEST_DATABASE_URL is not set.")
+@pytest.mark.parametrize("start_version", ["0009", "0010", "0011"])
+def test_live_postgresql_16_task12_migration_upgrades_preserve_records(
+    tmp_path: Path,
+    start_version: str,
+) -> None:
+    """Verify clean upgrades from 0009, 0010, and 0011 to 0012 preserve existing records."""
+    parsed = urlsplit(_TEST_DB_URL)
+    admin_url = urlunsplit((parsed.scheme, parsed.netloc, "/postgres", parsed.query, ""))
+    db_name = f"db_t12_upg_{start_version}_{uuid.uuid4().hex[:6]}"
+    db_url = urlunsplit((parsed.scheme, parsed.netloc, f"/{db_name}", parsed.query, ""))
+
+    with psycopg.connect(admin_url, autocommit=True) as admin_conn:
+        admin_conn.execute(sql.SQL("CREATE DATABASE {d}").format(d=sql.Identifier(db_name)))
+
+    try:
+        from app.db.migrations import discover_migrations
+
+        subset_dir = tmp_path / f"migrations_{start_version}"
+        subset_dir.mkdir(parents=True, exist_ok=True)
+        for mig in discover_migrations():
+            if mig.version <= start_version:
+                shutil.copy2(mig.path, subset_dir / mig.path.name)
+
+        async def _run_partial() -> None:
+            mgr = DatabaseManager(Settings(database_url=db_url))  # type: ignore[arg-type]
+            await mgr.startup()
+            try:
+                await MigrationRunner(mgr, migrations_dir=subset_dir).apply_pending()
+            finally:
+                await mgr.shutdown()
+
+        asyncio.run(_run_partial())
+
+        # Insert realistic pre-existing connection + pipeline + run records prior to upgrade
+        conn_id = str(uuid.uuid4())
+        map_id = str(uuid.uuid4())
+        pipe_id = str(uuid.uuid4())
+        run_id = str(uuid.uuid4())
+        enc = CredentialEncryptionService.from_settings(
+            Settings(
+                credential_encryption_keys=f'{{"v1":"{_TEST_MASTER_KEY_B64}"}}',  # type: ignore[arg-type]
+                credential_active_key_id="v1",
+            )
+        )
+        from app.schemas.connections import SqlStoredCredentials
+
+        sealed = enc.encrypt(
+            connection_id=conn_id,
+            connector_type="PostgreSQL",
+            credentials=SqlStoredCredentials(username="databridge", password="secret"),
+        )
+        cfg_json = json.dumps({"host": "127.0.0.1", "port": 5432, "database": "db"})
+        with psycopg.connect(db_url, autocommit=True) as c:
+            c.execute(
+                """
+                INSERT INTO connections (
+                    id, name, connector_type, endpoint, config, auth_configured
+                )
+                VALUES (%s, 'PreUpgrade PG', 'PostgreSQL', '127.0.0.1:5432/db', %s::jsonb, TRUE)
+                """,
+                (conn_id, cfg_json),
+            )
+            c.execute(
+                """
+                INSERT INTO connection_credentials (
+                    connection_id, ciphertext, nonce, key_id, algorithm, format_version
+                )
+                VALUES (%s, %s, %s, %s, %s, %s)
+                """,
+                (
+                    conn_id,
+                    sealed.ciphertext,
+                    sealed.nonce,
+                    sealed.key_id,
+                    sealed.algorithm,
+                    sealed.format_version,
+                ),
+            )
+            c.execute(
+                """
+                INSERT INTO mappings (
+                    id, name, source_connection_id, source_object_key,
+                    destination_connection_id, destination_object_key,
+                    status, mapping_version
+                )
+                VALUES (%s, 'PreUpgrade Map', %s, 'public.s', %s, 'public.d', 'valid', 1)
+                """,
+                (map_id, conn_id, conn_id),
+            )
+            c.execute(
+                """
+                INSERT INTO pipelines (
+                    id, name, source_connection_id, source_object_key,
+                    destination_connection_id, destination_object_key,
+                    mapping_id, sync_mode, write_strategy,
+                    status, is_enabled, pipeline_version
+                )
+                VALUES (
+                    %s, 'PreUpgrade Pipe', %s, 'public.s',
+                    %s, 'public.d', %s, 'full', 'upsert', 'ready', TRUE, 1
+                )
+                """,
+                (pipe_id, conn_id, conn_id, map_id),
+            )
+            c.execute(
+                """
+                INSERT INTO sync_runs (
+                    id, pipeline_id, pipeline_version, mapping_id, mapping_version,
+                    trigger_type, sync_mode, write_strategy,
+                    source_connection_id, source_object_key,
+                    destination_connection_id, destination_object_key,
+                    execution_snapshot, status, rows_inserted
+                )
+                VALUES (
+                    %s, %s, 1, %s, 1, 'manual', 'full', 'upsert',
+                    %s, 'public.s', %s, 'public.d', '{}'::jsonb, 'completed', 42
+                )
+                """,
+                (run_id, pipe_id, map_id, conn_id, conn_id),
+            )
+
+        # Upgrade cleanly to 0012 and verify repeated idempotent call applies 0 more
+        async def _upgrade_and_repeat() -> tuple[list[str], int]:
+            mgr = DatabaseManager(Settings(database_url=db_url))  # type: ignore[arg-type]
+            await mgr.startup()
+            try:
+                runner = MigrationRunner(mgr)
+                first = await runner.apply_pending()
+                second = await runner.apply_pending()
+                st = await runner.status()
+                assert st.current_version == "0012"
+                assert second == []
+                return [m.version for m in first], len(st.applied)
+            finally:
+                await mgr.shutdown()
+
+        applied_now, total_applied = asyncio.run(_upgrade_and_repeat())
+        expected_tail = [f"{v:04d}" for v in range(int(start_version) + 1, 13)]
+        assert applied_now == expected_tail
+        assert total_applied == 12
+
+        # Verify preserved records & credentials after upgrade + app boot
+        app_upg = create_app(
+            Settings(
+                database_url=db_url,  # type: ignore[arg-type]
+                credential_encryption_keys=f'{{"v1":"{_TEST_MASTER_KEY_B64}"}}',  # type: ignore[arg-type]
+                credential_active_key_id="v1",
+                scheduler_enabled=False,
+            )
+        )
+        with TestClient(app_upg) as client:
+            assert client.get(f"/api/v1/connections/{conn_id}").json()["name"] == "PreUpgrade PG"
+            assert client.get(f"/api/v1/pipelines/{pipe_id}").json()["name"] == "PreUpgrade Pipe"
+            assert client.get(f"/api/v1/runs/{run_id}").json()["counters"]["rowsInserted"] == 42
+    finally:
+        with psycopg.connect(admin_url, autocommit=True) as admin_conn:
+            admin_conn.execute(
+                "SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
+                "WHERE datname = %s AND pid <> pg_backend_pid()",
+                (db_name,),
+            )
+            admin_conn.execute(
+                sql.SQL("DROP DATABASE IF EXISTS {d}").format(d=sql.Identifier(db_name))
+            )

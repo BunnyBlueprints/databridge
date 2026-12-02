@@ -12,6 +12,7 @@ from app.db.pool import DatabaseManager
 logger = logging.getLogger("databridge.api")
 
 _MIGRATION_FILENAME_RE = re.compile(r"^(\d{4})_([a-z0-9_]+)\.sql$")
+MIGRATION_ADVISORY_LOCK_KEY = 842_012_001
 
 DEFAULT_MIGRATIONS_DIR = Path(__file__).resolve().parents[3] / "migrations"
 
@@ -132,48 +133,64 @@ class MigrationRunner:
         )
 
     async def apply_pending(self) -> list[MigrationFile]:
-        """Apply all pending migrations in deterministic version order."""
+        """Apply all pending migrations under a PostgreSQL advisory lock."""
         all_migrations = discover_migrations(self._migrations_dir)
         applied_now: list[MigrationFile] = []
 
         async with self._db.connection() as conn:
             async with conn.transaction():
-                await self._ensure_tracking_table(conn)
+                await conn.execute(
+                    "SELECT pg_advisory_lock(%s)",
+                    (MIGRATION_ADVISORY_LOCK_KEY,),
+                )
+            try:
+                async with conn.transaction():
+                    await self._ensure_tracking_table(conn)
 
-            async with conn.transaction():
-                existing = await self._fetch_applied(conn)
+                async with conn.transaction():
+                    existing = await self._fetch_applied(conn)
 
-            applied_versions = {item.version for item in existing}
+                applied_versions = {item.version for item in existing}
 
-            for migration in all_migrations:
-                if migration.version in applied_versions:
-                    continue
+                for migration in all_migrations:
+                    if migration.version in applied_versions:
+                        continue
 
-                sql_text = migration.path.read_text(encoding="utf-8").strip()
-                if not sql_text:
-                    raise MigrationError(f"Migration '{migration.label}' is empty.")
+                    sql_text = migration.path.read_text(encoding="utf-8").strip()
+                    if not sql_text:
+                        raise MigrationError(f"Migration '{migration.label}' is empty.")
 
+                    try:
+                        async with conn.transaction():
+                            await conn.execute(sql_text)
+                            await conn.execute(
+                                """
+                                INSERT INTO schema_migrations (version, name)
+                                VALUES (%s, %s)
+                                """,
+                                (migration.version, migration.name),
+                            )
+                        applied_now.append(migration)
+                        applied_versions.add(migration.version)
+                        logger.info("Applied database migration: %s", migration.label)
+                    except Exception as exc:
+                        logger.error(
+                            "Database migration failed (%s): %s",
+                            migration.label,
+                            type(exc).__name__,
+                        )
+                        raise MigrationError(
+                            f"Migration '{migration.label}' failed and was rolled back."
+                        ) from exc
+            finally:
                 try:
                     async with conn.transaction():
-                        await conn.execute(sql_text)
                         await conn.execute(
-                            """
-                            INSERT INTO schema_migrations (version, name)
-                            VALUES (%s, %s)
-                            """,
-                            (migration.version, migration.name),
+                            "SELECT pg_advisory_unlock(%s)",
+                            (MIGRATION_ADVISORY_LOCK_KEY,),
                         )
-                    applied_now.append(migration)
-                    applied_versions.add(migration.version)
-                    logger.info("Applied database migration: %s", migration.label)
-                except Exception as exc:
-                    logger.error(
-                        "Database migration failed (%s): %s",
-                        migration.label,
-                        type(exc).__name__,
-                    )
-                    raise MigrationError(
-                        f"Migration '{migration.label}' failed and was rolled back."
-                    ) from exc
+                except Exception:
+                    # Closing or recycling a failed session connection releases session locks.
+                    logger.debug("Migration advisory unlock skipped on closed/failed connection.")
 
         return applied_now

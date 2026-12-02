@@ -1,6 +1,17 @@
 export type DateRangeKey = '24h' | '7d' | '30d'
 
-export type SyncJobStatus = 'Success' | 'Failed' | 'Running' | 'Pending'
+export interface DateRangeOption {
+  key: DateRangeKey
+  label: string
+  shortLabel: string
+  windowHours: number
+}
+
+export const DATE_RANGE_OPTIONS: DateRangeOption[] = [
+  { key: '24h', label: 'Last 24 hours', shortLabel: '24h', windowHours: 24 },
+  { key: '7d', label: 'Last 7 days', shortLabel: '7d', windowHours: 168 },
+  { key: '30d', label: 'Last 30 days', shortLabel: '30d', windowHours: 720 },
+]
 
 export type ConnectorType =
   | 'PostgreSQL'
@@ -10,37 +21,14 @@ export type ConnectorType =
   | 'CSV'
   | 'JSON'
 
-export type ConnectionHealth = 'Healthy' | 'Degraded' | 'Inactive'
-
-export type ActivityType =
-  | 'sync_completed'
-  | 'sync_failed'
-  | 'connection_created'
-  | 'mapping_updated'
-  | 'sync_scheduled'
-
-export type ActivityStatus = 'success' | 'error' | 'info' | 'warning'
-
-export interface Workspace {
-  id: string
-  name: string
-  slug: string
-  environment: 'Production' | 'Staging' | 'Sandbox'
-}
-
 export interface KpiMetricData {
-  id: 'connections' | 'sync_jobs' | 'records_processed' | 'success_rate'
+  id: 'connections' | 'pipelines' | 'active_runs' | 'volume'
   label: string
   value: string
   secondaryText: string
-  trend?: {
-    value: string
-    direction: 'up' | 'down' | 'neutral'
-    isPositive: boolean
-  }
   indicator?: {
     label: string
-    tone: 'emerald' | 'amber' | 'neutral'
+    tone: 'emerald' | 'amber' | 'rose' | 'neutral'
   }
   sparkline: number[]
 }
@@ -51,46 +39,4 @@ export interface SyncActivityPoint {
   successfulSyncs: number
   failedSyncs: number
   recordsProcessed: number
-}
-
-export interface SyncJob {
-  id: string
-  name: string
-  schedule: string
-  sourceName: string
-  sourceType: ConnectorType
-  destinationName: string
-  destinationType: ConnectorType
-  status: SyncJobStatus
-  recordsProcessed: number
-  durationSeconds: number | null
-  lastRunLabel: string
-  lastRunTimestamp: number
-  errorMessage?: string
-}
-
-export interface ConnectionItem {
-  id: string
-  name: string
-  type: ConnectorType
-  health: ConnectionHealth
-  lastSuccessfulSync: string
-  hostHint: string
-}
-
-export interface ActivityEvent {
-  id: string
-  type: ActivityType
-  description: string
-  actorOrTarget: string
-  timestamp: string
-  status: ActivityStatus
-}
-
-export interface WorkspaceDashboardSnapshot {
-  kpisByRange: Record<DateRangeKey, KpiMetricData[]>
-  activitySeriesByRange: Record<DateRangeKey, SyncActivityPoint[]>
-  recentJobs: SyncJob[]
-  connections: ConnectionItem[]
-  activityFeed: ActivityEvent[]
 }

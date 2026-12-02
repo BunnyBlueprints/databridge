@@ -39,7 +39,9 @@ _COUNT_ELIGIBLE_RETENTION_SQL = """
     FROM sync_execution_logs l
     JOIN sync_runs r ON r.id = l.run_id
     WHERE l.event_at < %s
-      AND r.status NOT IN ('pending', 'running', 'retrying', 'recovering')
+      AND r.status NOT IN (
+          'pending', 'running', 'retrying', 'recovering', 'intervention_required'
+      )
 """
 
 _COUNT_PROTECTED_ACTIVE_SQL = """
@@ -47,7 +49,9 @@ _COUNT_PROTECTED_ACTIVE_SQL = """
     FROM sync_execution_logs l
     JOIN sync_runs r ON r.id = l.run_id
     WHERE l.event_at < %s
-      AND r.status IN ('pending', 'running', 'retrying', 'recovering')
+      AND r.status IN (
+          'pending', 'running', 'retrying', 'recovering', 'intervention_required'
+      )
 """
 
 _DELETE_RETENTION_BATCH_SQL = """
@@ -56,7 +60,9 @@ _DELETE_RETENTION_BATCH_SQL = """
         FROM sync_execution_logs l
         JOIN sync_runs r ON r.id = l.run_id
         WHERE l.event_at < %s
-          AND r.status NOT IN ('pending', 'running', 'retrying', 'recovering')
+          AND r.status NOT IN (
+              'pending', 'running', 'retrying', 'recovering', 'intervention_required'
+          )
         ORDER BY l.event_at ASC, l.id ASC
         LIMIT %s
     )
