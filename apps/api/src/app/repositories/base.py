@@ -58,6 +58,22 @@ _UNIQUE_CONSTRAINT_MESSAGES: dict[str, tuple[str, str]] = {
         "INVALID_CONFIGURATION",
         "Duplicate field path in schema object.",
     ),
+    "uq_pipeline_schedules_pipeline": (
+        "SCHEDULE_ALREADY_EXISTS",
+        "A recurring schedule already exists for this pipeline.",
+    ),
+    "uq_sched_jobs_occurrence_key": (
+        "DUPLICATE_SCHEDULE_OCCURRENCE",
+        "A scheduled execution job already exists for this occurrence.",
+    ),
+    "uq_sched_jobs_sched_occ": (
+        "DUPLICATE_SCHEDULE_OCCURRENCE",
+        "A scheduled execution job already exists for this schedule occurrence.",
+    ),
+    "uq_sync_runs_scheduled_job_id": (
+        "DUPLICATE_SCHEDULE_DISPATCH",
+        "A sync execution run is already linked to this scheduled job.",
+    ),
     "discovered_schemas_connection_id_key": (
         "INVALID_CONFIGURATION",
         "A discovered schema snapshot already exists for this connection.",
@@ -124,6 +140,11 @@ def translate_db_error(exc: Exception) -> DatabaseError:
     if isinstance(exc, psycopg.Error):
         return DatabaseError("Database operation failed.")
     return DatabaseError("Unexpected database error occurred.")
+
+
+def escape_like_pattern(query_text: str) -> str:
+    """Escape SQL LIKE/ILIKE wildcards consistently across parameterized searches."""
+    return query_text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
 class BaseRepository:

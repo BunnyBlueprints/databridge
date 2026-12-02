@@ -1,6 +1,5 @@
 import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom'
 import {
-  Activity,
   GitBranch,
   PlaySquare,
   PlusSquare,
@@ -12,7 +11,11 @@ import { ConnectionsPage } from './pages/ConnectionsPage'
 import { DashboardPage } from './pages/DashboardPage'
 import { DataExplorerPage } from './pages/DataExplorerPage'
 import { MappingStudioPage } from './pages/MappingStudioPage'
+import { PipelineRunDetailView } from './pages/PipelineRunDetailView'
+import { PipelinesPage } from './pages/PipelinesPage'
 import { PlaceholderPage } from './pages/PlaceholderPage'
+import { RunMonitoringPage } from './pages/RunMonitoringPage'
+import { SchedulesPage } from './pages/SchedulesPage'
 import { SyncJobDetailPage } from './pages/SyncJobDetailPage'
 
 function App() {
@@ -63,6 +66,14 @@ function App() {
 
             <Route path="/mapping-studio" element={<MappingStudioPage />} />
 
+            <Route path="/pipelines" element={<PipelinesPage />} />
+            <Route path="/pipelines/new" element={<PipelinesPage />} />
+            <Route path="/pipelines/:pipelineId" element={<PipelinesPage />} />
+            <Route path="/pipelines/:pipelineId/edit" element={<PipelinesPage />} />
+            <Route path="/schedules" element={<SchedulesPage />} />
+            <Route path="/runs" element={<RunMonitoringPage />} />
+            <Route path="/runs/:runId" element={<PipelineRunDetailView />} />
+
             <Route
               path="/transformations"
               element={
@@ -79,21 +90,7 @@ function App() {
               }
             />
 
-            <Route
-              path="/activity-logs"
-              element={
-                <PlaceholderPage
-                  title="Activity Logs"
-                  description="Audit worker execution logs, schema changes, and workspace events."
-                  icon={Activity}
-                  plannedCapabilities={[
-                    'Filterable audit trail by job, connector, severity, and time window',
-                    'Structured error traces for failed batches',
-                    'Exportable compliance logs',
-                  ]}
-                />
-              }
-            />
+            <Route path="/activity-logs" element={<RunMonitoringPage />} />
 
             <Route
               path="/settings"

@@ -222,10 +222,17 @@ async def test_migration_runner_upgrades_from_0002_to_0003_and_0004_idempotently
     assert [m.label for m in applied] == [
         "0003_create_discovered_schemas",
         "0004_create_mappings",
+        "0005_create_pipelines",
+        "0006_create_sync_runs",
+        "0007_incremental_sync_cursors",
+        "0008_reliability_checkpoints",
+        "0009_monitoring_logs_metrics",
+        "0010_scheduling_background_execution",
+        "0011_scheduler_lease_hardening",
     ]
     assert await runner.apply_pending() == []
     status = await runner.status()
-    assert status.current_version == "0004"
+    assert status.current_version == "0011"
     assert status.pending == []
 
 

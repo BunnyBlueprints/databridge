@@ -13,8 +13,10 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from app.api.routes.connections import router as connections_router
 from app.api.routes.health import router as health_router
 from app.api.routes.mappings import router as mappings_router
+from app.api.routes.monitoring import router as monitoring_router
 from app.api.routes.pipelines import router as pipelines_router
 from app.api.routes.runs import router as runs_router
+from app.api.routes.schedules import router as schedules_router
 from app.api.routes.schemas import router as schemas_router
 from app.core.config import Settings, get_settings
 from app.core.errors import (
@@ -35,8 +37,11 @@ from app.repositories.checkpoints import SyncCheckpointRepository
 from app.repositories.connections import ConnectionRepository
 from app.repositories.credentials import CredentialRepository
 from app.repositories.cursors import PipelineCursorRepository
+from app.repositories.execution_logs import SyncExecutionLogRepository
 from app.repositories.mappings import MappingRepository
+from app.repositories.monitoring import MonitoringRepository
 from app.repositories.pipelines import PipelineRepository
+from app.repositories.schedules import ScheduleRepository
 from app.repositories.schemas import SchemaRepository
 from app.repositories.sync_runs import SyncRunRepository
 from app.schemas.connections import ApiErrorResponse, ConnectionApiError
@@ -56,7 +61,9 @@ from app.services.execution.extractors import ExtractorRegistry
 from app.services.execution.service import SyncExecutionService
 from app.services.execution.writers import DestinationWriterRegistry
 from app.services.mappings import MappingService
+from app.services.monitoring import MonitoringService
 from app.services.pipelines import PipelineService
+from app.services.scheduling import PipelineSchedulerService
 from app.services.testers.registry import (
     ConnectorTesterRegistry,
     create_default_tester_registry,
@@ -186,9 +193,11 @@ def create_app(
         await application.state.database_manager.startup()
         if getattr(application.state.database_manager, "is_open", False):
             await application.state.sync_execution_service.recover_interrupted_runs()
+            await application.state.scheduler_service.start()
         try:
             yield
         finally:
+            await application.state.scheduler_service.shutdown()
             await application.state.sync_execution_service.shutdown_active_runs()
             await application.state.database_manager.shutdown()
 
@@ -222,6 +231,9 @@ def create_app(
     sync_run_repo = SyncRunRepository(resolved_db_manager)
     cursor_repo = PipelineCursorRepository(resolved_db_manager)
     checkpoint_repo = SyncCheckpointRepository(resolved_db_manager)
+    execution_log_repo = SyncExecutionLogRepository(resolved_db_manager)
+    monitoring_repo = MonitoringRepository(resolved_db_manager)
+    schedule_repo = ScheduleRepository(resolved_db_manager)
     connection_service = ConnectionService(
         connection_repo=connection_repo,
         credential_repo=credential_repo,
@@ -257,6 +269,7 @@ def create_app(
         pipeline_repo=pipeline_repo,
         cursor_repo=cursor_repo if isinstance(resolved_db_manager, DatabaseManager) else None,
         sync_run_repo=sync_run_repo if isinstance(resolved_db_manager, DatabaseManager) else None,
+        schedule_repo=schedule_repo if isinstance(resolved_db_manager, DatabaseManager) else None,
     )
     sync_execution_service = SyncExecutionService(
         pipeline_repo=pipeline_repo,
@@ -267,9 +280,42 @@ def create_app(
         sync_run_repo=sync_run_repo,
         cursor_repo=cursor_repo,
         checkpoint_repo=checkpoint_repo,
+        execution_log_repo=execution_log_repo,
         encryption_service=resolved_encryption_service,
         extractor_registry=extractor_registry,
         writer_registry=writer_registry,
+        log_max_context_bytes=resolved_settings.execution_log_max_context_bytes,
+        log_max_message_chars=resolved_settings.execution_log_max_message_chars,
+        max_concurrent_executions=resolved_settings.scheduler_max_concurrent_executions,
+    )
+    monitoring_service = MonitoringService(
+        sync_run_repo=sync_run_repo,
+        checkpoint_repo=checkpoint_repo,
+        log_repo=execution_log_repo,
+        monitoring_repo=monitoring_repo,
+        pipeline_repo=pipeline_repo,
+        execution_service=sync_execution_service,
+        default_retention_days=resolved_settings.execution_log_retention_days,
+        default_cleanup_batch_limit=resolved_settings.execution_log_cleanup_batch_limit,
+    )
+    scheduler_service = PipelineSchedulerService(
+        schedule_repo=schedule_repo,
+        pipeline_repo=pipeline_repo,
+        connection_repo=connection_repo,
+        sync_run_repo=sync_run_repo,
+        execution_service=sync_execution_service,
+        database_manager=resolved_db_manager,
+        scheduler_enabled=resolved_settings.scheduler_enabled,
+        poll_interval_seconds=resolved_settings.scheduler_poll_interval_seconds,
+        job_lease_seconds=resolved_settings.scheduler_job_lease_seconds,
+        lease_renewal_interval_seconds=resolved_settings.scheduler_lease_renewal_interval_seconds,
+        batch_size=resolved_settings.scheduler_batch_size,
+        max_concurrent_executions=resolved_settings.scheduler_max_concurrent_executions,
+        max_dispatch_attempts=resolved_settings.scheduler_max_dispatch_attempts,
+        min_interval_seconds=resolved_settings.scheduler_min_interval_seconds,
+        max_interval_seconds=resolved_settings.scheduler_max_interval_seconds,
+        max_catchup_occurrences=resolved_settings.scheduler_max_catchup_occurrences,
+        shutdown_timeout_seconds=resolved_settings.scheduler_shutdown_timeout_seconds,
     )
 
     application.state.settings = resolved_settings
@@ -286,11 +332,16 @@ def create_app(
     application.state.sync_run_repository = sync_run_repo
     application.state.cursor_repository = cursor_repo
     application.state.checkpoint_repository = checkpoint_repo
+    application.state.execution_log_repository = execution_log_repo
+    application.state.monitoring_repository = monitoring_repo
+    application.state.schedule_repository = schedule_repo
     application.state.connection_service = connection_service
     application.state.schema_discovery_service = schema_discovery_service
     application.state.mapping_service = mapping_service
     application.state.pipeline_service = pipeline_service
     application.state.sync_execution_service = sync_execution_service
+    application.state.monitoring_service = monitoring_service
+    application.state.scheduler_service = scheduler_service
 
     application.add_middleware(
         RequestSizeLimitMiddleware,
@@ -318,6 +369,8 @@ def create_app(
     application.include_router(mappings_router)
     application.include_router(pipelines_router)
     application.include_router(runs_router)
+    application.include_router(monitoring_router)
+    application.include_router(schedules_router)
 
     return application
 

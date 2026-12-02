@@ -28,7 +28,7 @@ SyncRunStatus = Literal[
     "cancelled",
     "intervention_required",
 ]
-SyncRunTriggerType = Literal["manual"]
+SyncRunTriggerType = Literal["manual", "scheduled"]
 SyncRunErrorPhase = Literal["plan", "extract", "transform", "write", "lifecycle"]
 CheckpointState = Literal[
     "pending",
@@ -144,6 +144,18 @@ class SyncRunResponse(BaseModel):
     lastResumedAt: datetime | None = None
     idempotencyMode: str | None = None
     interventionReason: str | None = None
+    extractDurationMs: int | None = Field(default=None, ge=0)
+    transformDurationMs: int | None = Field(default=None, ge=0)
+    writeDurationMs: int | None = Field(default=None, ge=0)
+    retryBackoffDurationMs: int | None = Field(default=None, ge=0)
+    recoveryDurationMs: int | None = Field(default=None, ge=0)
+    attemptedBatches: int = Field(default=0, ge=0)
+    retriedBatches: int = Field(default=0, ge=0)
+    replayedBatches: int = Field(default=0, ge=0)
+    scheduleId: UUID | None = None
+    scheduledJobId: UUID | None = None
+    scheduledFor: datetime | None = None
+    dispatchDelayMs: int | None = Field(default=None, ge=0)
     cancelRequestedAt: datetime | None = None
     startedAt: datetime | None = None
     finishedAt: datetime | None = None
@@ -170,7 +182,14 @@ class SyncRunResponse(BaseModel):
     def _normalize_required_dt(cls, value: datetime) -> datetime:
         return normalize_utc_timestamp(value)
 
-    @field_validator("cancelRequestedAt", "startedAt", "finishedAt", "nextRetryAt", "lastResumedAt")
+    @field_validator(
+        "cancelRequestedAt",
+        "startedAt",
+        "finishedAt",
+        "nextRetryAt",
+        "lastResumedAt",
+        "scheduledFor",
+    )
     @classmethod
     def _normalize_optional_dt(cls, value: datetime | None) -> datetime | None:
         return normalize_utc_timestamp(value) if value is not None else None

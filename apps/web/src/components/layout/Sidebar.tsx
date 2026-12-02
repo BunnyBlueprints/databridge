@@ -3,10 +3,12 @@ import { NavLink } from 'react-router-dom'
 import {
   Activity,
   Cable,
+  CalendarClock,
   Check,
   ChevronsUpDown,
   Compass,
   GitBranch,
+  Layers,
   LayoutDashboard,
   PanelLeftClose,
   PanelLeftOpen,
@@ -43,8 +45,10 @@ const NAV_GROUPS: NavGroupConfig[] = [
     title: 'Data Management',
     items: [
       { label: 'Connections', to: '/connections', icon: Cable },
-      { label: 'Sync Jobs', to: '/sync-jobs', icon: PlaySquare },
       { label: 'Data Explorer', to: '/data-explorer', icon: Compass },
+      { label: 'Pipelines', to: '/pipelines', icon: Layers },
+      { label: 'Schedules', to: '/schedules', icon: CalendarClock },
+      { label: 'Sync Jobs', to: '/sync-jobs', icon: PlaySquare },
     ],
   },
   {
@@ -57,6 +61,7 @@ const NAV_GROUPS: NavGroupConfig[] = [
   {
     title: 'Monitoring',
     items: [
+      { label: 'Run Monitor', to: '/runs', icon: PlaySquare },
       { label: 'Activity Logs', to: '/activity-logs', icon: Activity },
     ],
   },

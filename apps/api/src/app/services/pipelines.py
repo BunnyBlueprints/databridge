@@ -224,6 +224,7 @@ class PipelineService:
         pipeline_repo: PipelineRepository,
         cursor_repo: PipelineCursorRepository | None = None,
         sync_run_repo: SyncRunRepository | None = None,
+        schedule_repo: Any | None = None,
         capability_registry: ConnectorCapabilityRegistry | None = None,
     ) -> None:
         self._connection_repo = connection_repo
@@ -232,6 +233,7 @@ class PipelineService:
         self._pipeline_repo = pipeline_repo
         self._cursor_repo = cursor_repo
         self._sync_run_repo = sync_run_repo
+        self._schedule_repo = schedule_repo
         self._capability_registry = capability_registry or get_connector_capability_registry()
 
     def list_capabilities(self) -> ConnectorCapabilityListResponse:
@@ -554,6 +556,8 @@ class PipelineService:
                 message="Pipeline not found.",
                 http_status=status.HTTP_404_NOT_FOUND,
             )
+        if self._schedule_repo is not None:
+            await self._schedule_repo.disable_by_pipeline_id(canonical_id)
         return await self._enrich_one(archived)
 
     async def get_cursor_state(self, pipeline_id: str) -> PipelineCursorStateResponse:

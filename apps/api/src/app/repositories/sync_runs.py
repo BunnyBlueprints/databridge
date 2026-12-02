@@ -23,6 +23,10 @@ from app.schemas.sync_runs import (
     SyncRunTriggerType,
 )
 
+# Single PostgreSQL transaction advisory lock serializing global concurrency admission across
+# manual triggers, scheduler job claims, and atomic scheduled dispatches.
+GLOBAL_ADMISSION_LOCK_KEY = 842_011_001
+
 _RUN_RETURNING_COLS = """
     id, pipeline_id, pipeline_version, mapping_id, mapping_version,
     trigger_type, status, sync_mode, write_strategy,
@@ -37,7 +41,11 @@ _RUN_RETURNING_COLS = """
     cursor_strategy, cursor_field_path, cursor_before, cursor_after, cursor_advanced,
     retry_attempt, max_retries, next_retry_at, last_retry_error_code,
     recovery_count, resumed_from_checkpoint_seq, last_resumed_at,
-    idempotency_mode, intervention_reason, recovery_claim_id, recovery_lease_expires_at
+    idempotency_mode, intervention_reason, recovery_claim_id, recovery_lease_expires_at,
+    extract_duration_ms, transform_duration_ms, write_duration_ms,
+    retry_backoff_duration_ms, recovery_duration_ms,
+    attempted_batches, retried_batches, replayed_batches,
+    schedule_id, scheduled_job_id, scheduled_for, dispatch_delay_ms
 """
 
 _RUN_SELECT_COLS = """
@@ -56,6 +64,10 @@ _RUN_SELECT_COLS = """
     r.retry_attempt, r.max_retries, r.next_retry_at, r.last_retry_error_code,
     r.recovery_count, r.resumed_from_checkpoint_seq, r.last_resumed_at,
     r.idempotency_mode, r.intervention_reason, r.recovery_claim_id, r.recovery_lease_expires_at,
+    r.extract_duration_ms, r.transform_duration_ms, r.write_duration_ms,
+    r.retry_backoff_duration_ms, r.recovery_duration_ms,
+    r.attempted_batches, r.retried_batches, r.replayed_batches,
+    r.schedule_id, r.scheduled_job_id, r.scheduled_for, r.dispatch_delay_ms,
     p.name AS pipeline_name
 """
 
@@ -80,9 +92,16 @@ _INSERT_RUN_SQL = """
         cursor_field_path,
         cursor_before,
         max_retries,
-        idempotency_mode
+        idempotency_mode,
+        schedule_id,
+        scheduled_job_id,
+        scheduled_for,
+        dispatch_delay_ms
     )
-    VALUES (%s, %s, %s, %s, %s, %s, 'pending', %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+    VALUES (
+        %s, %s, %s, %s, %s, %s, 'pending', %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
+        %s, %s, %s, %s
+    )
     RETURNING __RET__
 """.replace("__RET__", _RUN_RETURNING_COLS)
 
@@ -138,6 +157,14 @@ _UPDATE_COUNTERS_SQL = """
         rows_skipped = %s,
         rows_failed = %s,
         batches_completed = %s,
+        extract_duration_ms = COALESCE(%s, extract_duration_ms),
+        transform_duration_ms = COALESCE(%s, transform_duration_ms),
+        write_duration_ms = COALESCE(%s, write_duration_ms),
+        retry_backoff_duration_ms = COALESCE(%s, retry_backoff_duration_ms),
+        recovery_duration_ms = COALESCE(%s, recovery_duration_ms),
+        attempted_batches = COALESCE(%s, attempted_batches),
+        retried_batches = COALESCE(%s, retried_batches),
+        replayed_batches = COALESCE(%s, replayed_batches),
         recovery_lease_expires_at = CASE
             WHEN recovery_claim_id IS NOT NULL THEN NOW() + (%s || ' seconds')::interval
             ELSE recovery_lease_expires_at
@@ -166,6 +193,14 @@ _MARK_RETRYING_SQL = """
         rows_skipped = %s,
         rows_failed = %s,
         batches_completed = %s,
+        extract_duration_ms = COALESCE(%s, extract_duration_ms),
+        transform_duration_ms = COALESCE(%s, transform_duration_ms),
+        write_duration_ms = COALESCE(%s, write_duration_ms),
+        retry_backoff_duration_ms = COALESCE(%s, retry_backoff_duration_ms),
+        recovery_duration_ms = COALESCE(%s, recovery_duration_ms),
+        attempted_batches = COALESCE(%s, attempted_batches),
+        retried_batches = COALESCE(%s, retried_batches),
+        replayed_batches = COALESCE(%s, replayed_batches),
         recovery_lease_expires_at = CASE
             WHEN recovery_claim_id IS NOT NULL THEN NOW() + (%s || ' seconds')::interval
             ELSE recovery_lease_expires_at
@@ -194,6 +229,14 @@ _MARK_INTERVENTION_SQL = """
         error_phase = %s,
         intervention_reason = %s,
         intervention_action_at = NOW(),
+        extract_duration_ms = COALESCE(%s, extract_duration_ms),
+        transform_duration_ms = COALESCE(%s, transform_duration_ms),
+        write_duration_ms = COALESCE(%s, write_duration_ms),
+        retry_backoff_duration_ms = COALESCE(%s, retry_backoff_duration_ms),
+        recovery_duration_ms = COALESCE(%s, recovery_duration_ms),
+        attempted_batches = COALESCE(%s, attempted_batches),
+        retried_batches = COALESCE(%s, retried_batches),
+        replayed_batches = COALESCE(%s, replayed_batches),
         next_retry_at = NULL,
         recovery_claim_id = NULL,
         recovery_lease_expires_at = NULL,
@@ -225,6 +268,14 @@ _FINALIZE_RUN_SQL = """
             WHEN %s::jsonb IS NOT NULL THEN COALESCE(execution_metadata, '{}'::jsonb) || %s::jsonb
             ELSE execution_metadata
         END,
+        extract_duration_ms = COALESCE(%s, extract_duration_ms),
+        transform_duration_ms = COALESCE(%s, transform_duration_ms),
+        write_duration_ms = COALESCE(%s, write_duration_ms),
+        retry_backoff_duration_ms = COALESCE(%s, retry_backoff_duration_ms),
+        recovery_duration_ms = COALESCE(%s, recovery_duration_ms),
+        attempted_batches = COALESCE(%s, attempted_batches),
+        retried_batches = COALESCE(%s, retried_batches),
+        replayed_batches = COALESCE(%s, replayed_batches),
         next_retry_at = NULL,
         recovery_claim_id = NULL,
         recovery_lease_expires_at = NULL,
@@ -367,7 +418,11 @@ def _row_to_run(row: tuple[Any, ...]) -> SyncRunResponse:
     )
     src_type = snapshot.get("sourceConnectorType")
     dst_type = snapshot.get("destinationConnectorType")
-    pipeline_name = str(row[47]) if len(row) > 47 and row[47] is not None else None
+    pipeline_name = str(row[59]) if len(row) > 59 and row[59] is not None else None
+    schedule_id = UUID(str(row[55])) if len(row) > 55 and row[55] is not None else None
+    scheduled_job_id = UUID(str(row[56])) if len(row) > 56 and row[56] is not None else None
+    scheduled_for = _as_utc(row[57]) if len(row) > 57 and row[57] is not None else None
+    dispatch_delay_ms = int(row[58]) if len(row) > 58 and row[58] is not None else None
     cursor_strategy = (
         cast(IncrementalCursorStrategy, str(row[31]))
         if len(row) > 31 and row[31] is not None
@@ -422,11 +477,37 @@ def _row_to_run(row: tuple[Any, ...]) -> SyncRunResponse:
         lastResumedAt=_as_utc(row[42]) if len(row) > 42 and row[42] is not None else None,
         idempotencyMode=str(row[43]) if len(row) > 43 and row[43] is not None else None,
         interventionReason=str(row[44]) if len(row) > 44 and row[44] is not None else None,
+        extractDurationMs=(int(row[47]) if len(row) > 47 and row[47] is not None else None),
+        transformDurationMs=(int(row[48]) if len(row) > 48 and row[48] is not None else None),
+        writeDurationMs=(int(row[49]) if len(row) > 49 and row[49] is not None else None),
+        retryBackoffDurationMs=(int(row[50]) if len(row) > 50 and row[50] is not None else None),
+        recoveryDurationMs=(int(row[51]) if len(row) > 51 and row[51] is not None else None),
+        attemptedBatches=int(row[52]) if len(row) > 52 and row[52] is not None else 0,
+        retriedBatches=int(row[53]) if len(row) > 53 and row[53] is not None else 0,
+        replayedBatches=int(row[54]) if len(row) > 54 and row[54] is not None else 0,
+        scheduleId=schedule_id,
+        scheduledJobId=scheduled_job_id,
+        scheduledFor=scheduled_for,
+        dispatchDelayMs=dispatch_delay_ms,
         cancelRequestedAt=_as_utc(row[26]) if row[26] is not None else None,
         startedAt=_as_utc(row[27]) if row[27] is not None else None,
         finishedAt=_as_utc(row[28]) if row[28] is not None else None,
         createdAt=_as_utc(row[29]),
         updatedAt=_as_utc(row[30]),
+    )
+
+
+def _timing_params(metrics_patch: dict[str, int | None] | None) -> tuple[int | None, ...]:
+    patch = metrics_patch or {}
+    return (
+        patch.get("extractDurationMs"),
+        patch.get("transformDurationMs"),
+        patch.get("writeDurationMs"),
+        patch.get("retryBackoffDurationMs"),
+        patch.get("recoveryDurationMs"),
+        patch.get("attemptedBatches"),
+        patch.get("retriedBatches"),
+        patch.get("replayedBatches"),
     )
 
 
@@ -440,6 +521,7 @@ class SyncRunRepository(BaseRepository):
         pipeline_version: int,
         mapping_id: str,
         mapping_version: int,
+        trigger_type: SyncRunTriggerType = "manual",
         sync_mode: PipelineSyncMode = "full",
         write_strategy: PipelineWriteStrategy,
         source_connection_id: str,
@@ -453,10 +535,15 @@ class SyncRunRepository(BaseRepository):
         cursor_before: str | None = None,
         max_retries: int = 0,
         idempotency_mode: str | None = None,
+        schedule_id: str | None = None,
+        scheduled_job_id: str | None = None,
+        scheduled_for: datetime | None = None,
+        dispatch_delay_ms: int | None = None,
+        max_concurrent_executions: int | None = None,
         run_id: str | None = None,
         conn: Any | None = None,
     ) -> SyncRunResponse:
-        """Create a pending execution run while enforcing single active run uniqueness."""
+        """Create a pending execution run while enforcing per-pipeline and global admission."""
         record_id = run_id or str(uuid4())
         params = (
             record_id,
@@ -464,7 +551,7 @@ class SyncRunRepository(BaseRepository):
             pipeline_version,
             mapping_id,
             mapping_version,
-            "manual",
+            trigger_type,
             sync_mode,
             write_strategy,
             source_connection_id,
@@ -478,10 +565,65 @@ class SyncRunRepository(BaseRepository):
             cursor_before,
             max(0, max_retries),
             idempotency_mode,
+            schedule_id,
+            scheduled_job_id,
+            scheduled_for,
+            dispatch_delay_ms,
         )
 
         async def _run(active_conn: Any) -> SyncRunResponse:
             try:
+                if max_concurrent_executions is not None:
+                    await active_conn.execute(
+                        "SELECT pg_advisory_xact_lock(%s)",
+                        (GLOBAL_ADMISSION_LOCK_KEY,),
+                    )
+                    cur_pipe = await active_conn.execute(
+                        """
+                        SELECT id FROM sync_runs
+                        WHERE pipeline_id = %s
+                          AND status IN ('pending', 'running', 'retrying', 'recovering')
+                        LIMIT 1
+                        """,
+                        (pipeline_id,),
+                    )
+                    if await cur_pipe.fetchone() is not None:
+                        raise DatabaseConflictError(
+                            "An execution run is already active for this pipeline.",
+                            error_code="PIPELINE_RUN_ALREADY_ACTIVE",
+                        )
+                    cur_active = await active_conn.execute(
+                        """
+                        SELECT COUNT(*) FROM sync_runs
+                        WHERE status IN ('pending', 'running', 'retrying', 'recovering')
+                        """
+                    )
+                    row_active = await cur_active.fetchone()
+                    active_count = int(row_active[0]) if row_active and row_active[0] else 0
+
+                    reserved_claims = 0
+                    cur_has_sched = await active_conn.execute(
+                        "SELECT to_regclass('scheduled_execution_jobs')"
+                    )
+                    has_sched = await cur_has_sched.fetchone()
+                    if has_sched is not None and has_sched[0] is not None:
+                        cur_res = await active_conn.execute(
+                            """
+                            SELECT COUNT(*) FROM scheduled_execution_jobs
+                            WHERE job_status = 'claimed'
+                              AND (claim_expires_at IS NULL OR claim_expires_at >= NOW())
+                            """
+                        )
+                        row_res = await cur_res.fetchone()
+                        reserved_claims = int(row_res[0]) if row_res and row_res[0] else 0
+
+                    if active_count + reserved_claims >= max_concurrent_executions:
+                        raise DatabaseConflictError(
+                            f"Global execution concurrency limit ({max_concurrent_executions}) "
+                            "is currently saturated.",
+                            error_code="GLOBAL_CONCURRENCY_LIMIT_REACHED",
+                        )
+
                 cur = await active_conn.execute(_INSERT_RUN_SQL, params)
                 row = await cur.fetchone()
                 if row is None:
@@ -510,6 +652,61 @@ class SyncRunRepository(BaseRepository):
                 cur = await active_conn.execute(_SELECT_RUN_BY_ID_SQL, (run_id,))
                 row = await cur.fetchone()
                 return _row_to_run(row) if row is not None else None
+            except DatabaseError:
+                raise
+            except Exception as exc:
+                raise translate_db_error(exc) from exc
+
+        if conn is not None:
+            return await _run(conn)
+        async with self.connection() as pooled_conn:
+            return await _run(pooled_conn)
+
+    async def get_by_scheduled_job_id(
+        self, scheduled_job_id: str, *, conn: Any | None = None
+    ) -> SyncRunResponse | None:
+        """Return an existing sync run linked to `scheduled_job_id` for crash reconciliation."""
+        sql_stmt = """
+            SELECT __SEL__
+            FROM sync_runs r
+            JOIN pipelines p ON p.id = r.pipeline_id
+            WHERE r.scheduled_job_id = %s
+        """.replace("__SEL__", _RUN_SELECT_COLS)
+
+        async def _run(active_conn: Any) -> SyncRunResponse | None:
+            try:
+                cur = await active_conn.execute(sql_stmt, (scheduled_job_id,))
+                row = await cur.fetchone()
+                return _row_to_run(row) if row is not None else None
+            except DatabaseError:
+                raise
+            except Exception as exc:
+                raise translate_db_error(exc) from exc
+
+        if conn is not None:
+            return await _run(conn)
+        async with self.connection() as pooled_conn:
+            return await _run(pooled_conn)
+
+    async def count_active_runs(
+        self,
+        *,
+        trigger_type: SyncRunTriggerType | None = None,
+        conn: Any | None = None,
+    ) -> int:
+        """Count currently active sync runs (optionally filtered by manual vs scheduled)."""
+        sql_stmt = """
+            SELECT COUNT(*)
+            FROM sync_runs
+            WHERE status IN ('pending', 'running', 'retrying', 'recovering')
+              AND (%s::text IS NULL OR trigger_type = %s)
+        """
+
+        async def _run(active_conn: Any) -> int:
+            try:
+                cur = await active_conn.execute(sql_stmt, (trigger_type, trigger_type))
+                row = await cur.fetchone()
+                return int(row[0]) if row and row[0] is not None else 0
             except DatabaseError:
                 raise
             except Exception as exc:
@@ -623,6 +820,7 @@ class SyncRunRepository(BaseRepository):
         *,
         expected_claim_id: str | None = None,
         lease_seconds: int = 120,
+        metrics_patch: dict[str, int | None] | None = None,
         conn: Any | None = None,
     ) -> SyncRunResponse | None:
         """Persist batch execution counters while renewing any active execution/recovery lease."""
@@ -634,6 +832,7 @@ class SyncRunRepository(BaseRepository):
             counters.rowsSkipped,
             counters.rowsFailed,
             counters.batchesCompleted,
+            *_timing_params(metrics_patch),
             max(10, lease_seconds),
             run_id,
             expected_claim_id,
@@ -670,6 +869,7 @@ class SyncRunRepository(BaseRepository):
         counters: SyncRunCounters,
         expected_claim_id: str | None = None,
         lease_seconds: int = 120,
+        metrics_patch: dict[str, int | None] | None = None,
         conn: Any | None = None,
     ) -> SyncRunResponse | None:
         """Persist transient retry state and backoff timestamp without finalizing the run."""
@@ -687,6 +887,7 @@ class SyncRunRepository(BaseRepository):
             counters.rowsSkipped,
             counters.rowsFailed,
             counters.batchesCompleted,
+            *_timing_params(metrics_patch),
             max(10, lease_seconds),
             run_id,
             expected_claim_id,
@@ -722,6 +923,7 @@ class SyncRunRepository(BaseRepository):
         error: SyncRunErrorInfo,
         intervention_reason: str,
         expected_claim_id: str | None = None,
+        metrics_patch: dict[str, int | None] | None = None,
         conn: Any | None = None,
     ) -> SyncRunResponse | None:
         """Pause run in intervention_required status when automatic replay is unsafe/exhausted."""
@@ -738,6 +940,7 @@ class SyncRunRepository(BaseRepository):
             error.message,
             error.phase,
             intervention_reason[:500],
+            *_timing_params(metrics_patch),
             run_id,
             expected_claim_id,
             expected_claim_id,
@@ -775,6 +978,7 @@ class SyncRunRepository(BaseRepository):
         cursor_advanced: bool = False,
         expected_claim_id: str | None = None,
         metadata_patch: dict[str, Any] | None = None,
+        metrics_patch: dict[str, int | None] | None = None,
         conn: Any | None = None,
     ) -> SyncRunResponse | None:
         """Persist final terminal run status, counters, duration, and sanitized error."""
@@ -796,6 +1000,7 @@ class SyncRunRepository(BaseRepository):
             cursor_advanced,
             patch_json,
             patch_json,
+            *_timing_params(metrics_patch),
             run_id,
             expected_claim_id,
             expected_claim_id,

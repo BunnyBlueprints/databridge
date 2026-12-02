@@ -152,10 +152,10 @@ When `ENABLE_API_DOCS=true` (default):
 - `CONNECTION_TEST_MAX_FILE_BYTES`: `262144` bytes (256 KB default) enforced on UTF-8 byte length of `fileContent`, leaving headroom for JSON encoding overhead within the 512 KB request limit.
 - `CONNECTION_TEST_TIMEOUT_SECONDS`: `10.0` seconds default.
 
-## Current Limitations
+## Current Capabilities & Boundaries
 
-- Connectivity tests validate reachability, authentication, and transient file syntax/structure only.
-- Data synchronization, schema discovery, file ingestion/import pipelines, and credential vault persistence are not implemented yet.
+- Persisted connectors (PG + AES-256-GCM credentials), schema discovery & drift tracking, field mappings, pipeline management, durable full & incremental sync execution (`PostgreSQL`, `MongoDB`), checkpoints/retries/recovery, structured execution monitoring logs/metrics, and recurring interval/cron scheduling (`pipeline_schedules`, `scheduled_execution_jobs`, `PipelineSchedulerService`) are active.
+- `MySQL`, `REST API`, `CSV`, and `JSON` connectors support connection testing and discovery only (`executionImplemented=false`). External queue brokers, DAG dependencies, and user auth/RBAC are not implemented yet.
 
 ## Tests & Lint
 

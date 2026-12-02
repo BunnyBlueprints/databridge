@@ -1,6 +1,6 @@
 import type { ReactNode } from 'react'
 
-export type BadgeTone = 'emerald' | 'rose' | 'amber' | 'zinc' | 'slate'
+export type BadgeTone = 'emerald' | 'rose' | 'amber' | 'sky' | 'zinc' | 'slate'
 
 interface BadgeProps {
   children: ReactNode
@@ -14,6 +14,7 @@ const TONE_CLASSES: Record<BadgeTone, string> = {
   emerald: 'border-emerald-200/80 bg-emerald-50 text-emerald-700',
   rose: 'border-rose-200/80 bg-rose-50 text-rose-700',
   amber: 'border-amber-200/80 bg-amber-50 text-amber-700',
+  sky: 'border-sky-200/80 bg-sky-50 text-sky-700',
   zinc: 'border-zinc-200 bg-zinc-100/80 text-zinc-700',
   slate: 'border-slate-200 bg-slate-50 text-slate-600',
 }
@@ -22,6 +23,7 @@ const DOT_CLASSES: Record<BadgeTone, string> = {
   emerald: 'bg-emerald-500',
   rose: 'bg-rose-500',
   amber: 'bg-amber-500',
+  sky: 'bg-sky-500',
   zinc: 'bg-zinc-400',
   slate: 'bg-slate-400',
 }
