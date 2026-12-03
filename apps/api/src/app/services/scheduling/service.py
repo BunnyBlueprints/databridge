@@ -181,6 +181,8 @@ class PipelineSchedulerService:
         self,
         pipeline_id: str,
         payload: PipelineScheduleUpsertRequest,
+        *,
+        actor_user_id: str | None = None,
     ) -> PipelineScheduleResponse:
         """Create a recurring schedule for a pipeline and persist its initial next_run_at."""
         canonical_pid = _parse_pipeline_uuid(pipeline_id)
@@ -236,12 +238,15 @@ class PipelineSchedulerService:
             next_run_at=next_run_at,
             overlap_policy=payload.overlapPolicy,
             misfire_policy=payload.misfirePolicy,
+            actor_user_id=actor_user_id,
         )
 
     async def update_pipeline_schedule(
         self,
         pipeline_id: str,
         payload: PipelineScheduleUpsertRequest,
+        *,
+        actor_user_id: str | None = None,
     ) -> PipelineScheduleResponse:
         """Update an existing pipeline schedule with optimistic concurrency protection."""
         canonical_pid = _parse_pipeline_uuid(pipeline_id)
@@ -280,6 +285,7 @@ class PipelineSchedulerService:
             overlap_policy=payload.overlapPolicy,
             misfire_policy=payload.misfirePolicy,
             expected_version=payload.expectedVersion,
+            actor_user_id=actor_user_id,
         )
         if updated is None:
             raise ConnectionApiError(
@@ -294,6 +300,7 @@ class PipelineSchedulerService:
         pipeline_id: str,
         *,
         expected_version: int | None = None,
+        actor_user_id: str | None = None,
     ) -> PipelineScheduleResponse:
         """Enable a pipeline's schedule and recalculate its next upcoming occurrence."""
         canonical_pid = _parse_pipeline_uuid(pipeline_id)
@@ -331,6 +338,7 @@ class PipelineSchedulerService:
             enabled=True,
             next_run_at=next_run_at,
             expected_version=expected_version,
+            actor_user_id=actor_user_id,
         )
         if updated is None:
             raise ConnectionApiError(
@@ -345,6 +353,7 @@ class PipelineSchedulerService:
         pipeline_id: str,
         *,
         expected_version: int | None = None,
+        actor_user_id: str | None = None,
     ) -> PipelineScheduleResponse:
         """Disable a pipeline schedule and cancel unstarted pending occurrence jobs."""
         canonical_pid = _parse_pipeline_uuid(pipeline_id)
@@ -354,6 +363,7 @@ class PipelineSchedulerService:
             enabled=False,
             next_run_at=None,
             expected_version=expected_version,
+            actor_user_id=actor_user_id,
         )
         if updated is None:
             raise ConnectionApiError(

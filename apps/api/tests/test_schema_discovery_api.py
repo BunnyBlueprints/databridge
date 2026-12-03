@@ -497,12 +497,16 @@ def _make_test_app(
     db_conn: _SchemaInMemoryDbConn | None = None,
     discoverer_registry: ConnectorDiscovererRegistry | None = None,
 ) -> tuple[Any, _SchemaInMemoryDbConn]:
+    from tests.auth_helpers import override_actor
+
     conn = db_conn or _SchemaInMemoryDbConn()
     mgr = _InMemorySchemaDbManager(conn)
-    app = create_app(
-        settings=_make_app_settings(),
-        database_manager=mgr,
-        discoverer_registry=discoverer_registry or create_default_discoverer_registry(),
+    app = override_actor(
+        create_app(
+            settings=_make_app_settings(),
+            database_manager=mgr,
+            discoverer_registry=discoverer_registry or create_default_discoverer_registry(),
+        )
     )
     return app, conn
 
@@ -816,6 +820,9 @@ async def test_live_postgresql_16_schema_discovery_end_to_end() -> None:
 
         app = create_app(settings=settings, database_manager=manager)
         with TestClient(app, raise_server_exceptions=False) as client:
+            from tests.auth_helpers import login_live_test_client
+
+            login_live_test_client(client, app)
             creds_payload: dict[str, Any] = {"username": username}
             if password:
                 creds_payload["password"] = password

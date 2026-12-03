@@ -8,6 +8,8 @@ import {
   RefreshCw,
 } from 'lucide-react'
 import { Link, useSearchParams } from 'react-router-dom'
+import { useAuth } from '../components/auth/AuthContext.tsx'
+import { PERMISSIONS } from '../types/auth.ts'
 import {
   createInitialDiscoveryForm,
   isTransientFileConnector,
@@ -57,6 +59,9 @@ interface SnapshotDisplayState {
 }
 
 export function DataExplorerPage() {
+  const { hasPermission } = useAuth()
+  const canDiscoverSchemas = hasPermission(PERMISSIONS.SCHEMAS_DISCOVER)
+
   const [searchParams, setSearchParams] = useSearchParams()
   const initialParamId = searchParams.get('connectionId')
 
@@ -665,7 +670,7 @@ export function DataExplorerPage() {
           </Card>
 
           {/* Discovery Options & Trigger */}
-          {selectedConnection && (
+          {selectedConnection && canDiscoverSchemas && (
             <DiscoveryOptionsPanel
               connection={selectedConnection}
               values={discoveryForm}

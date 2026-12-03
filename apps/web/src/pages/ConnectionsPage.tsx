@@ -10,12 +10,14 @@ import {
   X,
 } from 'lucide-react'
 import { AddConnectionModal } from '../components/connections/AddConnectionModal.tsx'
+import { useAuth } from '../components/auth/AuthContext.tsx'
 import { ConnectionCard } from '../components/connections/ConnectionCard.tsx'
 import { ConnectionDetailsModal } from '../components/connections/ConnectionDetailsModal.tsx'
 import { DeleteConnectionDialog } from '../components/connections/DeleteConnectionDialog.tsx'
 import { TestConnectionModal } from '../components/connections/TestConnectionModal.tsx'
 import { Button } from '../components/ui/Button.tsx'
 import { Card, CardContent } from '../components/ui/Card.tsx'
+import { PERMISSIONS } from '../types/auth.ts'
 import {
   ConnectionApiClientError,
   createConnection,
@@ -45,6 +47,9 @@ interface FeedbackBanner {
 }
 
 export function ConnectionsPage() {
+  const { hasPermission } = useAuth()
+  const canManageConnections = hasPermission(PERMISSIONS.CONNECTIONS_MANAGE)
+
   const [connections, setConnections] = useState<Connection[]>([])
   const [totalFiltered, setTotalFiltered] = useState(0)
   const [allConnectionsSummary, setAllConnectionsSummary] = useState<
@@ -327,18 +332,20 @@ export function ConnectionsPage() {
             <span>Refresh</span>
           </Button>
 
-          <Button
-            variant="primary"
-            size="sm"
-            onClick={() => {
-              setEditingConnection(null)
-              setIsAddModalOpen(true)
-            }}
-            className="h-[34px]"
-          >
-            <Plus className="h-3.5 w-3.5" aria-hidden="true" />
-            <span>Add Connection</span>
-          </Button>
+          {canManageConnections && (
+            <Button
+              variant="primary"
+              size="sm"
+              onClick={() => {
+                setEditingConnection(null)
+                setIsAddModalOpen(true)
+              }}
+              className="h-[34px]"
+            >
+              <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>Add Connection</span>
+            </Button>
+          )}
         </div>
       </div>
 
@@ -503,7 +510,7 @@ export function ConnectionsPage() {
               >
                 Clear filters
               </Button>
-            ) : (
+            ) : canManageConnections ? (
               <Button
                 variant="primary"
                 size="sm"
@@ -516,7 +523,7 @@ export function ConnectionsPage() {
                 <Plus className="h-3.5 w-3.5" aria-hidden="true" />
                 <span>Add Connection</span>
               </Button>
-            )}
+            ) : null}
           </CardContent>
         </Card>
       ) : (
@@ -526,37 +533,45 @@ export function ConnectionsPage() {
               key={connection.id}
               connection={connection}
               onViewDetails={setSelectedConnection}
-              onEdit={handleStartEdit}
-              onTestConnection={handleStartTest}
-              onDelete={(target) => {
-                setDeleteError(null)
-                setDeletingConnection(target)
-              }}
+              onEdit={canManageConnections ? handleStartEdit : undefined}
+              onTestConnection={canManageConnections ? handleStartTest : undefined}
+              onDelete={
+                canManageConnections
+                  ? (target) => {
+                      setDeleteError(null)
+                      setDeletingConnection(target)
+                    }
+                  : undefined
+              }
             />
           ))}
         </div>
       )}
 
-      <AddConnectionModal
-        isOpen={isAddModalOpen}
-        mode="create"
-        onClose={() => setIsAddModalOpen(false)}
-        onCreateConnection={handleCreateConnection}
-      />
+      {canManageConnections && (
+        <>
+          <AddConnectionModal
+            isOpen={isAddModalOpen}
+            mode="create"
+            onClose={() => setIsAddModalOpen(false)}
+            onCreateConnection={handleCreateConnection}
+          />
 
-      <AddConnectionModal
-        isOpen={editingConnection !== null}
-        mode="edit"
-        initialConnection={editingConnection}
-        onClose={() => setEditingConnection(null)}
-        onUpdateConnection={handleUpdateConnection}
-      />
+          <AddConnectionModal
+            isOpen={editingConnection !== null}
+            mode="edit"
+            initialConnection={editingConnection}
+            onClose={() => setEditingConnection(null)}
+            onUpdateConnection={handleUpdateConnection}
+          />
+        </>
+      )}
 
       <ConnectionDetailsModal
         connection={selectedConnection}
         onClose={() => setSelectedConnection(null)}
-        onEdit={handleStartEdit}
-        onTestConnection={handleStartTest}
+        onEdit={canManageConnections ? handleStartEdit : undefined}
+        onTestConnection={canManageConnections ? handleStartTest : undefined}
       />
 
       <TestConnectionModal

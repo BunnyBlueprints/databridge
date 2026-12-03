@@ -13,19 +13,29 @@ import {
   CardHeader,
   CardTitle,
 } from '../ui/Card'
+import { useAuth } from '../auth/AuthContext.tsx'
+import { PERMISSIONS, type Permission } from '../../types/auth.ts'
 
-const QUICK_ACTIONS = [
+const QUICK_ACTIONS: ReadonlyArray<{
+  title: string
+  description: string
+  to: string
+  icon: typeof Layers
+  requiredPermission?: Permission
+}> = [
   {
     title: 'Create Pipeline',
     description: 'Configure full or incremental sync execution',
     to: '/pipelines/new',
     icon: Layers,
+    requiredPermission: PERMISSIONS.PIPELINES_WRITE,
   },
   {
     title: 'Add Connection',
     description: 'Register and test PostgreSQL, MongoDB, or other connectors',
     to: '/connections',
     icon: Cable,
+    requiredPermission: PERMISSIONS.CONNECTIONS_MANAGE,
   },
   {
     title: 'Manage Schedules',
@@ -39,9 +49,15 @@ const QUICK_ACTIONS = [
     to: '/runs',
     icon: Activity,
   },
-] as const
+]
 
 export function QuickActions() {
+  const { hasPermission } = useAuth()
+  const visibleActions = QUICK_ACTIONS.filter(
+    (action) =>
+      !action.requiredPermission || hasPermission(action.requiredPermission),
+  )
+
   return (
     <Card className="dark:border-zinc-800 dark:bg-zinc-900">
       <CardHeader>
@@ -52,7 +68,7 @@ export function QuickActions() {
       </CardHeader>
 
       <CardContent className="grid grid-cols-1 gap-2.5 p-4 sm:grid-cols-2 lg:grid-cols-4">
-        {QUICK_ACTIONS.map((action) => {
+        {visibleActions.map((action) => {
           const Icon = action.icon
           return (
             <Link

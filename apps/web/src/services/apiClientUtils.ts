@@ -96,3 +96,79 @@ export function resolveTimeoutMs(
   }
   return defaultTimeoutMs
 }
+
+const CSRF_HEADER_NAME = 'X-CSRF-Token'
+const CSRF_COOKIE_NAME = 'databridge_csrf'
+const UNSAFE_HTTP_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE'])
+
+let inMemoryCsrfToken: string | null = null
+let unauthorizedHandler: (() => void) | null = null
+
+export function setCsrfToken(token: string | null): void {
+  inMemoryCsrfToken =
+    typeof token === 'string' && token.trim().length > 0 ? token.trim() : null
+}
+
+function readCsrfCookieFromDocument(): string | null {
+  if (typeof document === 'undefined' || typeof document.cookie !== 'string') {
+    return null
+  }
+  const parts = document.cookie.split(';')
+  for (const part of parts) {
+    const trimmed = part.trim()
+    if (trimmed.startsWith(`${CSRF_COOKIE_NAME}=`)) {
+      const value = trimmed.slice(CSRF_COOKIE_NAME.length + 1).trim()
+      if (value) {
+        try {
+          return decodeURIComponent(value)
+        } catch {
+          return value
+        }
+      }
+    }
+  }
+  return null
+}
+
+export function getCsrfToken(): string | null {
+  return inMemoryCsrfToken ?? readCsrfCookieFromDocument()
+}
+
+export function registerUnauthorizedHandler(
+  handler: (() => void) | null,
+): void {
+  unauthorizedHandler = handler
+}
+
+export function notifyUnauthorizedIfNeeded(
+  httpStatus: number,
+  path: string,
+): void {
+  if (httpStatus !== 401) return
+  if (
+    path.startsWith('/api/v1/auth/login') ||
+    path.startsWith('/api/v1/auth/status')
+  ) {
+    return
+  }
+  unauthorizedHandler?.()
+}
+
+export function buildAuthenticatedFetchInit(
+  init: RequestInit,
+  explicitCsrfToken?: string | null,
+): RequestInit {
+  const method = (init.method ?? 'GET').toUpperCase()
+  const headers = new Headers(init.headers)
+  if (UNSAFE_HTTP_METHODS.has(method)) {
+    const csrfToken = explicitCsrfToken ?? getCsrfToken()
+    if (csrfToken && !headers.has(CSRF_HEADER_NAME)) {
+      headers.set(CSRF_HEADER_NAME, csrfToken)
+    }
+  }
+  return {
+    ...init,
+    headers,
+    credentials: 'include',
+  }
+}

@@ -4,18 +4,29 @@ import {
   Cable,
   CalendarClock,
   Compass,
+  KeyRound,
   Layers,
   LayoutDashboard,
+  LogOut,
   Moon,
   PanelLeftClose,
   PanelLeftOpen,
   PlaySquare,
   Settings,
+  ShieldCheck,
   Sun,
+  Users,
   Workflow,
   X,
 } from 'lucide-react'
 import type { LucideIcon } from 'lucide-react'
+import { PERMISSIONS, type Permission } from '../../types/auth.ts'
+import { useAuth } from '../auth/AuthContext.tsx'
+import {
+  getRoleBadgeTone,
+  getRoleDisplayLabel,
+} from '../auth/authRouting.ts'
+import { Badge } from '../ui/Badge.tsx'
 import { Tooltip } from '../ui/Tooltip'
 import { useWorkspace } from './WorkspaceContext'
 
@@ -24,6 +35,7 @@ interface NavItemConfig {
   to: string
   icon: LucideIcon
   end?: boolean
+  requiredPermission?: Permission
 }
 
 interface NavGroupConfig {
@@ -56,8 +68,28 @@ const NAV_GROUPS: NavGroupConfig[] = [
     ],
   },
   {
+    title: 'Administration',
+    items: [
+      {
+        label: 'Users',
+        to: '/admin/users',
+        icon: Users,
+        requiredPermission: PERMISSIONS.USERS_MANAGE,
+      },
+      {
+        label: 'Security Audit',
+        to: '/admin/audit',
+        icon: ShieldCheck,
+        requiredPermission: PERMISSIONS.SECURITY_AUDIT_READ,
+      },
+    ],
+  },
+  {
     title: 'System',
-    items: [{ label: 'Settings', to: '/settings', icon: Settings }],
+    items: [
+      { label: 'Settings', to: '/settings', icon: Settings },
+      { label: 'Change Password', to: '/change-password', icon: KeyRound },
+    ],
   },
 ]
 
@@ -98,7 +130,15 @@ export function Sidebar({
   onNavigate,
   mobileCloseButton = false,
 }: SidebarProps) {
-  const { theme, toggleTheme, instanceLabel } = useWorkspace()
+  const { theme, toggleTheme } = useWorkspace()
+  const { user, hasPermission, signOut } = useAuth()
+
+  const visibleGroups = NAV_GROUPS.map((group) => ({
+    ...group,
+    items: group.items.filter(
+      (item) => !item.requiredPermission || hasPermission(item.requiredPermission),
+    ),
+  })).filter((group) => group.items.length > 0)
 
   return (
     <div className="flex h-full flex-col bg-white select-none dark:bg-zinc-950">
@@ -164,21 +204,20 @@ export function Sidebar({
         </div>
       )}
 
-      {/* Control plane context indicator */}
-      {!collapsed && (
+      {/* Authenticated account identity */}
+      {!collapsed && user && (
         <div className="border-b border-zinc-200/80 px-3 py-2.5 dark:border-zinc-800">
-          <div className="flex items-center gap-2 rounded-md border border-zinc-200/90 bg-zinc-50/70 px-2.5 py-1.5 dark:border-zinc-800 dark:bg-zinc-900">
-            <span
-              className="h-2 w-2 shrink-0 rounded-full bg-emerald-500"
-              aria-hidden="true"
-            />
-            <div className="min-w-0">
-              <div className="truncate text-xs font-medium text-zinc-900 dark:text-zinc-100">
-                {instanceLabel}
-              </div>
-              <div className="truncate text-[11px] text-zinc-500 dark:text-zinc-400">
-                Single-Operator Mode
-              </div>
+          <div className="rounded-md border border-zinc-200/90 bg-zinc-50/70 px-2.5 py-2 dark:border-zinc-800 dark:bg-zinc-900">
+            <div className="flex items-center justify-between gap-1.5">
+              <span className="truncate text-xs font-medium text-zinc-900 dark:text-zinc-100">
+                {user.displayName}
+              </span>
+              <Badge tone={getRoleBadgeTone(user.role)}>
+                {getRoleDisplayLabel(user.role)}
+              </Badge>
+            </div>
+            <div className="mt-0.5 truncate text-[11px] text-zinc-500 dark:text-zinc-400">
+              {user.email}
             </div>
           </div>
         </div>
@@ -189,7 +228,7 @@ export function Sidebar({
         aria-label="Primary navigation"
         className="flex-1 space-y-4 overflow-y-auto px-2.5 py-3"
       >
-        {NAV_GROUPS.map((group, groupIdx) => (
+        {visibleGroups.map((group, groupIdx) => (
           <div
             key={group.title}
             className={
@@ -250,8 +289,8 @@ export function Sidebar({
         ))}
       </nav>
 
-      {/* Bottom theme toggle */}
-      <div className="border-t border-zinc-200/80 p-2.5 dark:border-zinc-800">
+      {/* Bottom theme toggle & sign out */}
+      <div className="space-y-1 border-t border-zinc-200/80 p-2.5 dark:border-zinc-800">
         <Tooltip
           label={theme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme'}
           enabled={collapsed}
@@ -274,6 +313,20 @@ export function Sidebar({
                 <span>{theme === 'dark' ? 'Light Theme' : 'Dark Theme'}</span>
               )}
             </span>
+          </button>
+        </Tooltip>
+
+        <Tooltip label="Sign out" enabled={collapsed}>
+          <button
+            type="button"
+            onClick={() => void signOut()}
+            aria-label="Sign out"
+            className={`flex w-full cursor-pointer items-center rounded-md px-2 py-1.5 text-xs font-medium text-rose-700 transition-colors hover:bg-rose-50 focus-visible:ring-2 focus-visible:ring-rose-600 focus-visible:outline-none dark:text-rose-400 dark:hover:bg-rose-950/40 ${
+              collapsed ? 'justify-center' : 'gap-2'
+            }`}
+          >
+            <LogOut className="h-4 w-4 shrink-0" aria-hidden="true" />
+            {!collapsed && <span>Sign Out</span>}
           </button>
         </Tooltip>
       </div>

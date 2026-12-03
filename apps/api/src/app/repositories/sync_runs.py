@@ -45,7 +45,9 @@ _RUN_RETURNING_COLS = """
     extract_duration_ms, transform_duration_ms, write_duration_ms,
     retry_backoff_duration_ms, recovery_duration_ms,
     attempted_batches, retried_batches, replayed_batches,
-    schedule_id, scheduled_job_id, scheduled_for, dispatch_delay_ms
+    schedule_id, scheduled_job_id, scheduled_for, dispatch_delay_ms,
+    initiated_by_user_id, initiated_by_type, cancelled_by_user_id,
+    recovered_by_user_id, recovered_by_type
 """
 
 _RUN_SELECT_COLS = """
@@ -68,7 +70,10 @@ _RUN_SELECT_COLS = """
     r.retry_backoff_duration_ms, r.recovery_duration_ms,
     r.attempted_batches, r.retried_batches, r.replayed_batches,
     r.schedule_id, r.scheduled_job_id, r.scheduled_for, r.dispatch_delay_ms,
-    p.name AS pipeline_name
+    r.initiated_by_user_id, r.initiated_by_type, r.cancelled_by_user_id,
+    r.recovered_by_user_id, r.recovered_by_type,
+    p.name AS pipeline_name,
+    u_init.email AS initiated_by_email
 """
 
 _INSERT_RUN_SQL = """
@@ -97,11 +102,13 @@ _INSERT_RUN_SQL = """
         scheduled_job_id,
         scheduled_for,
         dispatch_delay_ms,
-        owner_instance_id
+        owner_instance_id,
+        initiated_by_user_id,
+        initiated_by_type
     )
     VALUES (
         %s, %s, %s, %s, %s, %s, 'pending', %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
-        %s, %s, %s, %s, %s::uuid
+        %s, %s, %s, %s, %s::uuid, %s::uuid, %s
     )
     RETURNING __RET__
 """.replace("__RET__", _RUN_RETURNING_COLS)
@@ -110,6 +117,7 @@ _SELECT_RUN_BY_ID_SQL = """
     SELECT __SEL__
     FROM sync_runs r
     JOIN pipelines p ON p.id = r.pipeline_id
+    LEFT JOIN users u_init ON u_init.id = r.initiated_by_user_id
     WHERE r.id = %s
 """.replace("__SEL__", _RUN_SELECT_COLS)
 
@@ -124,6 +132,7 @@ _LIST_RUNS_BY_PIPELINE_SQL = """
     SELECT __SEL__
     FROM sync_runs r
     JOIN pipelines p ON p.id = r.pipeline_id
+    LEFT JOIN users u_init ON u_init.id = r.initiated_by_user_id
     WHERE r.pipeline_id = %s
       AND (%s::text IS NULL OR r.status = %s)
     ORDER BY r.created_at DESC, r.id DESC
@@ -334,6 +343,7 @@ _REQUEST_CANCEL_SQL = """
     UPDATE sync_runs
     SET
         cancel_requested_at = COALESCE(cancel_requested_at, NOW()),
+        cancelled_by_user_id = COALESCE(cancelled_by_user_id, %s::uuid),
         status = CASE
             WHEN status IN ('pending', 'retrying', 'intervention_required') THEN 'cancelled'
             ELSE status
@@ -401,6 +411,8 @@ _CLAIM_RECOVERY_SQL = """
         recovery_claim_id = %s::uuid,
         recovery_lease_expires_at = NOW() + (%s || ' seconds')::interval,
         owner_instance_id = COALESCE(%s::uuid, owner_instance_id),
+        recovered_by_user_id = %s::uuid,
+        recovered_by_type = %s,
         recovery_count = recovery_count + 1,
         last_resumed_at = NOW(),
         next_retry_at = NULL,
@@ -473,11 +485,25 @@ def _row_to_run(row: tuple[Any, ...]) -> SyncRunResponse:
     )
     src_type = snapshot.get("sourceConnectorType")
     dst_type = snapshot.get("destinationConnectorType")
-    pipeline_name = str(row[59]) if len(row) > 59 and row[59] is not None else None
     schedule_id = UUID(str(row[55])) if len(row) > 55 and row[55] is not None else None
     scheduled_job_id = UUID(str(row[56])) if len(row) > 56 and row[56] is not None else None
     scheduled_for = _as_utc(row[57]) if len(row) > 57 and row[57] is not None else None
     dispatch_delay_ms = int(row[58]) if len(row) > 58 and row[58] is not None else None
+    initiated_by_user_id = UUID(str(row[59])) if len(row) > 59 and row[59] is not None else None
+    initiated_by_type = (
+        cast(Literal["user", "scheduler", "system"], str(row[60]))
+        if len(row) > 60 and row[60] is not None
+        else None
+    )
+    cancelled_by_user_id = UUID(str(row[61])) if len(row) > 61 and row[61] is not None else None
+    recovered_by_user_id = UUID(str(row[62])) if len(row) > 62 and row[62] is not None else None
+    recovered_by_type = (
+        cast(Literal["user", "system"], str(row[63]))
+        if len(row) > 63 and row[63] is not None
+        else None
+    )
+    pipeline_name = str(row[64]) if len(row) > 64 and row[64] is not None else None
+    initiated_by_email = str(row[65]) if len(row) > 65 and row[65] is not None else None
     cursor_strategy = (
         cast(IncrementalCursorStrategy, str(row[31]))
         if len(row) > 31 and row[31] is not None
@@ -544,6 +570,12 @@ def _row_to_run(row: tuple[Any, ...]) -> SyncRunResponse:
         scheduledJobId=scheduled_job_id,
         scheduledFor=scheduled_for,
         dispatchDelayMs=dispatch_delay_ms,
+        initiatedByUserId=initiated_by_user_id,
+        initiatedByType=initiated_by_type,
+        initiatedByEmail=initiated_by_email,
+        cancelledByUserId=cancelled_by_user_id,
+        recoveredByUserId=recovered_by_user_id,
+        recoveredByType=recovered_by_type,
         cancelRequestedAt=_as_utc(row[26]) if row[26] is not None else None,
         startedAt=_as_utc(row[27]) if row[27] is not None else None,
         finishedAt=_as_utc(row[28]) if row[28] is not None else None,
@@ -596,11 +628,18 @@ class SyncRunRepository(BaseRepository):
         dispatch_delay_ms: int | None = None,
         max_concurrent_executions: int | None = None,
         owner_instance_id: str | None = None,
+        initiated_by_user_id: str | None = None,
+        initiated_by_type: Literal["user", "scheduler", "system"] | None = None,
         run_id: str | None = None,
         conn: Any | None = None,
     ) -> SyncRunResponse:
         """Create a pending execution run while enforcing per-pipeline and global admission."""
         record_id = run_id or str(uuid4())
+        resolved_init_type = initiated_by_type or (
+            "scheduler"
+            if trigger_type == "scheduled"
+            else ("user" if initiated_by_user_id else "system")
+        )
         params = (
             record_id,
             pipeline_id,
@@ -626,6 +665,8 @@ class SyncRunRepository(BaseRepository):
             scheduled_for,
             dispatch_delay_ms,
             owner_instance_id,
+            initiated_by_user_id,
+            resolved_init_type,
         )
 
         async def _run(active_conn: Any) -> SyncRunResponse:
@@ -727,6 +768,7 @@ class SyncRunRepository(BaseRepository):
             SELECT __SEL__
             FROM sync_runs r
             JOIN pipelines p ON p.id = r.pipeline_id
+            LEFT JOIN users u_init ON u_init.id = r.initiated_by_user_id
             WHERE r.scheduled_job_id = %s
         """.replace("__SEL__", _RUN_SELECT_COLS)
 
@@ -1145,13 +1187,18 @@ class SyncRunRepository(BaseRepository):
         allow_from_statuses: tuple[str, ...] = ("pending", "running", "retrying", "recovering"),
         max_concurrent_executions: int | None = None,
         owner_instance_id: str | None = None,
+        recovered_by_user_id: str | None = None,
+        recovered_by_type: Literal["user", "system"] | None = None,
         conn: Any | None = None,
     ) -> SyncRunResponse | None:
         """Atomically claim a run with lease fencing and global concurrency admission control."""
+        resolved_rec_type = recovered_by_type or ("user" if recovered_by_user_id else "system")
         params = (
             claim_id,
             max(1, lease_seconds),
             owner_instance_id,
+            recovered_by_user_id,
+            resolved_rec_type,
             run_id,
             list(allow_from_statuses),
         )
@@ -1375,13 +1422,14 @@ class SyncRunRepository(BaseRepository):
         self,
         run_id: str,
         *,
+        cancelled_by_user_id: str | None = None,
         conn: Any | None = None,
     ) -> SyncRunResponse | None:
         """Mark cancellation requested; cancels immediately if waiting, raises if terminal."""
 
         async def _run(active_conn: Any) -> SyncRunResponse | None:
             try:
-                cur = await active_conn.execute(_REQUEST_CANCEL_SQL, (run_id,))
+                cur = await active_conn.execute(_REQUEST_CANCEL_SQL, (cancelled_by_user_id, run_id))
                 row = await cur.fetchone()
                 if row is not None:
                     return _row_to_run(row)

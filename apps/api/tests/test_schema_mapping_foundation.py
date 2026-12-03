@@ -230,10 +230,11 @@ async def test_migration_runner_upgrades_from_0002_to_0003_and_0004_idempotently
         "0010_scheduling_background_execution",
         "0011_scheduler_lease_hardening",
         "0012_execution_hardening_and_ownership",
+        "0013_authentication_authorization",
     ]
     assert await runner.apply_pending() == []
     status = await runner.status()
-    assert status.current_version == "0012"
+    assert status.current_version == "0013"
     assert status.pending == []
 
 

@@ -12,8 +12,10 @@ import {
   X,
 } from 'lucide-react'
 import { Link } from 'react-router-dom'
+import { PERMISSIONS } from '../../types/auth.ts'
 import type { Connection } from '../../types/connection.ts'
 import type { MappingRecord, MappingStatus } from '../../types/mapping.ts'
+import { useAuth } from '../auth/AuthContext.tsx'
 import { Badge } from '../ui/Badge.tsx'
 import { Button } from '../ui/Button.tsx'
 import { Card, CardContent, CardHeader } from '../ui/Card.tsx'
@@ -81,6 +83,8 @@ export function MappingListView({
   onOpenMapping,
   onDeleteRequest,
 }: MappingListViewProps) {
+  const { hasPermission } = useAuth()
+  const canWriteMappings = hasPermission(PERMISSIONS.MAPPINGS_WRITE)
   const connectionById = new Map(connections.map((c) => [c.id, c]))
   const hasFilters =
     searchQuery.trim() !== '' ||
@@ -120,10 +124,12 @@ export function MappingListView({
             />
             <span>Refresh</span>
           </Button>
-          <Button variant="primary" size="sm" onClick={onCreateNew}>
-            <Plus className="h-3.5 w-3.5" aria-hidden="true" />
-            <span>New Mapping</span>
-          </Button>
+          {canWriteMappings && (
+            <Button variant="primary" size="sm" onClick={onCreateNew}>
+              <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>New Mapping</span>
+            </Button>
+          )}
         </div>
       </div>
 
@@ -281,10 +287,12 @@ export function MappingListView({
                       <Compass className="h-3.5 w-3.5" aria-hidden="true" />
                       <span>Open Data Explorer</span>
                     </Link>
-                    <Button variant="primary" size="sm" onClick={onCreateNew}>
-                      <Plus className="h-3.5 w-3.5" aria-hidden="true" />
-                      <span>Create First Mapping</span>
-                    </Button>
+                    {canWriteMappings && (
+                      <Button variant="primary" size="sm" onClick={onCreateNew}>
+                        <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+                        <span>Create First Mapping</span>
+                      </Button>
+                    )}
                   </>
                 )}
               </div>
@@ -407,20 +415,22 @@ export function MappingListView({
                                 className="h-3 w-3"
                                 aria-hidden="true"
                               />
-                              <span>Edit</span>
+                              <span>{canWriteMappings ? 'Edit' : 'View'}</span>
                             </Button>
-                            <button
-                              type="button"
-                              onClick={() => onDeleteRequest(mapping)}
-                              aria-label={`Delete mapping ${mapping.name}`}
-                              className="inline-flex h-7 cursor-pointer items-center gap-1 rounded-md border border-zinc-200 bg-white px-2 text-[11px] font-medium text-rose-600 transition-colors hover:border-rose-200 hover:bg-rose-50 focus-visible:ring-2 focus-visible:ring-rose-600 focus-visible:outline-none dark:border-zinc-700 dark:bg-zinc-800 dark:text-rose-400 dark:hover:border-rose-900 dark:hover:bg-rose-950/40"
-                            >
-                              <Trash2
-                                className="h-3 w-3"
-                                aria-hidden="true"
-                              />
-                              <span>Delete</span>
-                            </button>
+                            {canWriteMappings && (
+                              <button
+                                type="button"
+                                onClick={() => onDeleteRequest(mapping)}
+                                aria-label={`Delete mapping ${mapping.name}`}
+                                className="inline-flex h-7 cursor-pointer items-center gap-1 rounded-md border border-zinc-200 bg-white px-2 text-[11px] font-medium text-rose-600 transition-colors hover:border-rose-200 hover:bg-rose-50 focus-visible:ring-2 focus-visible:ring-rose-600 focus-visible:outline-none dark:border-zinc-700 dark:bg-zinc-800 dark:text-rose-400 dark:hover:border-rose-900 dark:hover:bg-rose-950/40"
+                              >
+                                <Trash2
+                                  className="h-3 w-3"
+                                  aria-hidden="true"
+                                />
+                                <span>Delete</span>
+                              </button>
+                            )}
                           </div>
                         </td>
                       </tr>

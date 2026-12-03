@@ -1040,9 +1040,13 @@ def test_validation_api_valid_invalid_revalidation_and_preview() -> None:
         },
     )
 
-    app = create_app(
-        settings=_make_app_settings(),
-        database_manager=_InMemoryValidationDbManager(stub),  # type: ignore[arg-type]
+    from tests.auth_helpers import override_actor
+
+    app = override_actor(
+        create_app(
+            settings=_make_app_settings(),
+            database_manager=_InMemoryValidationDbManager(stub),  # type: ignore[arg-type]
+        )
     )
 
     with TestClient(app, raise_server_exceptions=False) as client:
@@ -1189,9 +1193,13 @@ def test_validation_concurrency_prevents_stale_overwrite() -> None:
         },
     )
 
-    app = create_app(
-        settings=_make_app_settings(),
-        database_manager=_InMemoryValidationDbManager(stub),  # type: ignore[arg-type]
+    from tests.auth_helpers import override_actor
+
+    app = override_actor(
+        create_app(
+            settings=_make_app_settings(),
+            database_manager=_InMemoryValidationDbManager(stub),  # type: ignore[arg-type]
+        )
     )
     with TestClient(app, raise_server_exceptions=False) as client:
         created = client.post(
@@ -1297,6 +1305,9 @@ async def test_live_postgres16_mapping_validation_drift_and_concurrency() -> Non
 
         app = create_app(settings=settings, database_manager=manager)
         with TestClient(app, raise_server_exceptions=False) as client:
+            from tests.auth_helpers import login_live_test_client
+
+            login_live_test_client(client, app)
             creds_payload: dict[str, Any] = {"username": username}
             if password_str:
                 creds_payload["password"] = password_str

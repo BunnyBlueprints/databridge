@@ -32,7 +32,8 @@ _SCHEDULE_COLS = """
     s.missed_occurrence_count, s.skipped_occurrence_count, s.schedule_version,
     s.created_at, s.updated_at,
     p.name AS pipeline_name, p.status AS pipeline_status, p.is_enabled AS pipeline_is_enabled,
-    r.status AS last_run_status
+    r.status AS last_run_status,
+    s.created_by_user_id, s.updated_by_user_id, u_upd.email AS updated_by_email
 """
 
 _JOB_COLS = """
@@ -101,6 +102,9 @@ def _row_to_schedule(row: tuple[Any, ...]) -> PipelineScheduleResponse:
             cron_expression=cron_expr,
             timezone_name=tz_name,
         ),
+        createdByUserId=UUID(str(row[26])) if len(row) > 26 and row[26] is not None else None,
+        updatedByUserId=UUID(str(row[27])) if len(row) > 27 and row[27] is not None else None,
+        updatedByEmail=str(row[28]) if len(row) > 28 and row[28] is not None else None,
         createdAt=_as_utc(row[20]),
         updatedAt=_as_utc(row[21]),
     )
@@ -144,6 +148,7 @@ class ScheduleRepository(BaseRepository):
             FROM pipeline_schedules s
             JOIN pipelines p ON p.id = s.pipeline_id
             LEFT JOIN sync_runs r ON r.id = s.last_run_id
+            LEFT JOIN users u_upd ON u_upd.id = s.updated_by_user_id
             WHERE s.pipeline_id = %s
         """.replace("__COLS__", _SCHEDULE_COLS)
 
@@ -171,6 +176,7 @@ class ScheduleRepository(BaseRepository):
             FROM pipeline_schedules s
             JOIN pipelines p ON p.id = s.pipeline_id
             LEFT JOIN sync_runs r ON r.id = s.last_run_id
+            LEFT JOIN users u_upd ON u_upd.id = s.updated_by_user_id
             WHERE s.id = %s
         """.replace("__COLS__", _SCHEDULE_COLS)
 
@@ -203,6 +209,7 @@ class ScheduleRepository(BaseRepository):
         next_run_at: datetime | None,
         overlap_policy: OverlapPolicy,
         misfire_policy: MisfirePolicy,
+        actor_user_id: str | None = None,
         conn: Any | None = None,
     ) -> PipelineScheduleResponse:
         """Insert a recurring schedule for a pipeline."""
@@ -211,9 +218,9 @@ class ScheduleRepository(BaseRepository):
             INSERT INTO pipeline_schedules (
                 id, pipeline_id, schedule_type, interval_value, interval_unit,
                 cron_expression, timezone, is_enabled, start_at, next_run_at,
-                overlap_policy, misfire_policy
+                overlap_policy, misfire_policy, created_by_user_id, updated_by_user_id
             )
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::uuid, %s::uuid)
         """
         params = (
             schedule_id,
@@ -228,6 +235,8 @@ class ScheduleRepository(BaseRepository):
             next_run_at,
             overlap_policy,
             misfire_policy,
+            actor_user_id,
+            actor_user_id,
         )
 
         async def _run(active_conn: Any) -> PipelineScheduleResponse:
@@ -262,6 +271,7 @@ class ScheduleRepository(BaseRepository):
         overlap_policy: OverlapPolicy,
         misfire_policy: MisfirePolicy,
         expected_version: int | None = None,
+        actor_user_id: str | None = None,
         conn: Any | None = None,
     ) -> PipelineScheduleResponse | None:
         """Update schedule configuration atomically with optimistic concurrency enforcement."""
@@ -281,6 +291,7 @@ class ScheduleRepository(BaseRepository):
                 next_run_at = %s,
                 overlap_policy = %s,
                 misfire_policy = %s,
+                updated_by_user_id = COALESCE(%s::uuid, updated_by_user_id),
                 schedule_version = schedule_version + 1,
                 updated_at = NOW()
             WHERE pipeline_id = %s
@@ -313,6 +324,7 @@ class ScheduleRepository(BaseRepository):
                         next_run_at,
                         overlap_policy,
                         misfire_policy,
+                        actor_user_id,
                         pipeline_id,
                         expected_version,
                         expected_version,
@@ -357,6 +369,7 @@ class ScheduleRepository(BaseRepository):
         enabled: bool,
         next_run_at: datetime | None,
         expected_version: int | None = None,
+        actor_user_id: str | None = None,
         conn: Any | None = None,
     ) -> PipelineScheduleResponse | None:
         """Enable or disable a pipeline schedule cleanly with version increment."""
@@ -368,6 +381,7 @@ class ScheduleRepository(BaseRepository):
             SET
                 is_enabled = %s,
                 next_run_at = %s,
+                updated_by_user_id = COALESCE(%s::uuid, updated_by_user_id),
                 schedule_version = schedule_version + 1,
                 updated_at = NOW()
             WHERE pipeline_id = %s
@@ -388,7 +402,14 @@ class ScheduleRepository(BaseRepository):
                     )
                 cur_upd = await active_conn.execute(
                     upd_sql,
-                    (enabled, next_run_at, pipeline_id, expected_version, expected_version),
+                    (
+                        enabled,
+                        next_run_at,
+                        actor_user_id,
+                        pipeline_id,
+                        expected_version,
+                        expected_version,
+                    ),
                 )
                 row_upd = await cur_upd.fetchone()
                 if row_upd is None:
@@ -504,6 +525,7 @@ class ScheduleRepository(BaseRepository):
                 "SELECT __COLS__ FROM pipeline_schedules s "
                 "JOIN pipelines p ON p.id = s.pipeline_id "
                 "LEFT JOIN sync_runs r ON r.id = s.last_run_id "
+                "LEFT JOIN users u_upd ON u_upd.id = s.updated_by_user_id "
                 "WHERE __WHERE__ ORDER BY s.is_enabled DESC, s.next_run_at ASC NULLS LAST, "
                 "s.updated_at DESC LIMIT %s OFFSET %s"
             )
@@ -1178,7 +1200,7 @@ class ScheduleRepository(BaseRepository):
                 cursor_strategy, cursor_field_path, cursor_before,
                 max_retries, idempotency_mode,
                 schedule_id, scheduled_job_id, scheduled_for, dispatch_delay_ms,
-                owner_instance_id
+                owner_instance_id, initiated_by_user_id, initiated_by_type
             )
             VALUES (
                 %s, %s, %s, %s, %s,
@@ -1186,7 +1208,7 @@ class ScheduleRepository(BaseRepository):
                 %s, %s, %s, %s,
                 %s, %s, %s, %s, %s,
                 %s, %s,
-                %s, %s, %s, %s, %s::uuid
+                %s, %s, %s, %s, %s::uuid, NULL, 'scheduler'
             )
             RETURNING __RET__
         """.replace("__RET__", _RUN_RETURNING_COLS)

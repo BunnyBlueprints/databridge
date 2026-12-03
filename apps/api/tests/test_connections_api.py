@@ -450,10 +450,14 @@ def _make_test_client(
     resolved_settings = settings or _persistent_settings(active_key_id="k1")
     db_manager = _InMemoryDatabaseManager(resolved_settings, resolved_conn)
     registry = _RecordedDispatchRegistry(db_conn=resolved_conn, force_fail=force_fail)
-    app = create_app(
-        settings=resolved_settings,
-        registry=registry,
-        database_manager=db_manager,
+    from tests.auth_helpers import override_actor
+
+    app = override_actor(
+        create_app(
+            settings=resolved_settings,
+            registry=registry,
+            database_manager=db_manager,
+        )
     )
     client = TestClient(app, raise_server_exceptions=False)
     return client, resolved_conn, registry
@@ -944,11 +948,15 @@ def test_error_sanitization_and_saved_test_failure_never_leak_secrets(
 
     registry = _RecordedDispatchRegistry(db_conn=db_conn)
     registry.register(_LeakyRestTester())
+    from tests.auth_helpers import override_actor
+
     settings = _persistent_settings(active_key_id="k1")
-    app = create_app(
-        settings=settings,
-        registry=registry,
-        database_manager=_InMemoryDatabaseManager(settings, db_conn),
+    app = override_actor(
+        create_app(
+            settings=settings,
+            registry=registry,
+            database_manager=_InMemoryDatabaseManager(settings, db_conn),
+        )
     )
 
     with caplog.at_level(logging.DEBUG, logger="databridge.api"):
@@ -1109,9 +1117,13 @@ def test_legacy_precorrection_credential_row_remains_readable_without_leaking_us
 
 
 def test_stateless_mode_remains_operational_for_task03() -> None:
-    app = create_app(
-        settings=Settings(database_url=None),
-        registry=_RecordedDispatchRegistry(),
+    from tests.auth_helpers import override_actor
+
+    app = override_actor(
+        create_app(
+            settings=Settings(database_url=None),
+            registry=_RecordedDispatchRegistry(),
+        )
     )
     with TestClient(app, raise_server_exceptions=False) as client:
         stateless_test = client.post(
@@ -1162,6 +1174,9 @@ async def test_live_postgresql_crud_encryption_and_saved_test() -> None:
 
         unique_suffix = uuid.uuid4().hex[:8]
         with TestClient(app, raise_server_exceptions=False) as client:
+            from tests.auth_helpers import login_live_test_client
+
+            login_live_test_client(client, app)
             create_resp = client.post(
                 "/api/v1/connections",
                 json={

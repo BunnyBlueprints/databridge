@@ -70,6 +70,7 @@ from app.services.execution.writers import (
 )
 from app.services.monitoring import MonitoringService
 from app.services.scheduling import PipelineSchedulerService
+from tests.auth_helpers import login_live_test_client
 from tests.test_pipelines_api import _build_offline_app_fixture
 
 _TEST_DB_URL = os.environ.get("DATABRIDGE_TEST_DATABASE_URL", "")
@@ -131,6 +132,8 @@ class _InMemorySyncRunRepo:
         max_concurrent_executions: int | None = None,
         owner_instance_id: str | None = None,
         run_id: str | None = None,
+        initiated_by_user_id: str | None = None,
+        initiated_by_type: str | None = None,
         conn: Any | None = None,
     ) -> SyncRunResponse:
         del conn, owner_instance_id
@@ -202,6 +205,8 @@ class _InMemorySyncRunRepo:
             resumedFromCheckpointSeq=None,
             idempotencyMode=idempotency_mode,
             interventionReason=None,
+            initiatedByUserId=uuid.UUID(initiated_by_user_id) if initiated_by_user_id else None,
+            initiatedByType=(initiated_by_type or ("user" if initiated_by_user_id else "system")),  # type: ignore[arg-type]
             startedAt=None,
             finishedAt=None,
             createdAt=now,
@@ -460,7 +465,13 @@ class _InMemorySyncRunRepo:
         self.claims[run_id] = (None, None)
         return upd
 
-    async def request_cancel(self, run_id: str, conn: Any | None = None) -> SyncRunResponse | None:
+    async def request_cancel(
+        self,
+        run_id: str,
+        *,
+        cancelled_by_user_id: str | None = None,
+        conn: Any | None = None,
+    ) -> SyncRunResponse | None:
         del conn
         cur = self.runs.get(run_id)
         if cur is None:
@@ -476,6 +487,8 @@ class _InMemorySyncRunRepo:
             update={
                 "status": next_status,
                 "cancelRequestedAt": cur.cancelRequestedAt or now,
+                "cancelledByUserId": cur.cancelledByUserId
+                or (uuid.UUID(cancelled_by_user_id) if cancelled_by_user_id else None),
                 "finishedAt": now if next_status == "cancelled" else cur.finishedAt,
                 "updatedAt": now,
             }
@@ -511,6 +524,8 @@ class _InMemorySyncRunRepo:
         ),
         max_concurrent_executions: int | None = None,
         owner_instance_id: str | None = None,
+        recovered_by_user_id: str | None = None,
+        recovered_by_type: str | None = None,
         conn: Any | None = None,
     ) -> SyncRunResponse | None:
         del conn, max_concurrent_executions, owner_instance_id
@@ -527,6 +542,11 @@ class _InMemorySyncRunRepo:
                 "status": "recovering",
                 "recoveryCount": cur.recoveryCount + 1,
                 "interventionReason": None,
+                "recoveredByUserId": (
+                    uuid.UUID(recovered_by_user_id) if recovered_by_user_id else None
+                ),
+                "recoveredByType": recovered_by_type
+                or ("user" if recovered_by_user_id else "system"),
                 "updatedAt": now,
             }
         )
@@ -1894,7 +1914,9 @@ def _wire_offline_execution_app(
     ctx["scheduler_service"] = scheduler_svc
     ctx["written_rows"] = written_rows
     ctx["app_conn_repo"] = app.state.connection_repository
-    return app, ctx
+    from tests.auth_helpers import override_actor
+
+    return override_actor(app), ctx
 
 
 def _make_pg_connection(conn_repo: Any, conn_id: str, name: str) -> None:
@@ -2269,6 +2291,7 @@ def test_live_postgresql_16_full_execution_lifecycle_and_concurrency() -> None:
     app = create_app(settings=_live_settings(_TEST_DB_URL))
     try:
         with TestClient(app) as client:
+            login_live_test_client(client, app)
             src_conn = client.post(
                 "/api/v1/connections",
                 json=_parse_pg_connection_payload(_TEST_DB_URL, f"PG Src {tag}"),
@@ -2648,6 +2671,7 @@ def test_live_postgresql_and_mongodb_8_cross_database_execution() -> None:
 
         app = create_app(settings=_live_settings(_TEST_DB_URL))
         with TestClient(app) as client:
+            login_live_test_client(client, app)
             pg_conn = client.post(
                 "/api/v1/connections",
                 json=_parse_pg_connection_payload(_TEST_DB_URL, f"PG {tag}"),
@@ -3164,6 +3188,7 @@ def test_live_postgresql_16_incremental_timestamp_ties_lookback_monotonic_decima
     app = create_app(settings=_live_settings(_TEST_DB_URL))
     try:
         with TestClient(app) as client:
+            login_live_test_client(client, app)
             src_conn = client.post(
                 "/api/v1/connections",
                 json=_parse_pg_connection_payload(_TEST_DB_URL, f"PG Inc Src {tag}"),
@@ -3457,6 +3482,7 @@ def test_live_mongodb_and_postgres_incremental_execution_and_cursor_safety() -> 
 
         app = create_app(settings=_live_settings(_TEST_DB_URL))
         with TestClient(app) as client:
+            login_live_test_client(client, app)
             pg_conn = client.post(
                 "/api/v1/connections",
                 json=_parse_pg_connection_payload(_TEST_DB_URL, f"PG Inc {tag}"),
@@ -3966,6 +3992,7 @@ def test_live_postgresql_16_task09_checkpoints_restart_recovery_retry_and_ambigu
     app = create_app(settings)
     try:
         with TestClient(app) as client:
+            login_live_test_client(client, app)
             src_conn = client.post(
                 "/api/v1/connections",
                 json=_parse_pg_connection_payload(_TEST_DB_URL, f"T09 PG Src {pg_schema}"),
@@ -4213,6 +4240,7 @@ def test_live_postgresql_16_task09_checkpoints_restart_recovery_retry_and_ambigu
             asyncio.run(
                 app2.state.sync_execution_service.recover_interrupted_runs(wait_for_resumed=True)
             )
+            login_live_test_client(client2, app2)
             rec_run = client2.get(f"/api/v1/runs/{crashed_run.id}").json()
             assert rec_run["status"] == "completed"
             assert rec_run["recoveryCount"] == 1
@@ -4323,6 +4351,7 @@ def test_live_postgresql_16_task09_checkpoints_restart_recovery_retry_and_ambigu
             asyncio.run(
                 app3.state.sync_execution_service.recover_interrupted_runs(wait_for_resumed=True)
             )
+            login_live_test_client(client3, app3)
             paused = client3.get(f"/api/v1/runs/{amb_ups.id}").json()
             assert paused["status"] == "intervention_required"
             rel_paused = client3.get(f"/api/v1/runs/{amb_ups.id}/reliability").json()
@@ -4397,6 +4426,7 @@ def test_live_mongodb_task09_checkpoints_recovery_and_ambiguity() -> None:
         settings = _live_settings(_TEST_DB_URL)
         app = create_app(settings)
         with TestClient(app) as client:
+            login_live_test_client(client, app)
             pg_conn = client.post(
                 "/api/v1/connections",
                 json=_parse_pg_connection_payload(_TEST_DB_URL, f"T09 MongoPG Src {tag}"),
@@ -4627,6 +4657,7 @@ def test_live_mongodb_task09_checkpoints_recovery_and_ambiguity() -> None:
             asyncio.run(
                 app2.state.sync_execution_service.recover_interrupted_runs(wait_for_resumed=True)
             )
+            login_live_test_client(client2, app2)
             assert (
                 client2.get(f"/api/v1/runs/{r_amb_m.id}").json()["status"]
                 == "intervention_required"
@@ -4936,6 +4967,7 @@ def test_live_postgresql_16_task10_monitoring_logs_metrics_history_and_retention
     app = create_app(settings)
     try:
         with TestClient(app) as client:
+            login_live_test_client(client, app)
             src_conn = client.post(
                 "/api/v1/connections",
                 json=_parse_pg_connection_payload(_TEST_DB_URL, f"T10 Src {pg_schema}"),
@@ -5501,6 +5533,7 @@ def test_live_postgresql_16_task11_scheduling_concurrency_misfire_restart_and_au
     app = create_app(settings_manual_poll)
     try:
         with TestClient(app) as client:
+            login_live_test_client(client, app)
             src_conn = client.post(
                 "/api/v1/connections",
                 json=_parse_pg_connection_payload(_TEST_DB_URL, f"T11 Src {pg_schema}"),
@@ -5813,6 +5846,7 @@ def test_live_postgresql_16_task11_scheduling_concurrency_misfire_restart_and_au
         )
         restarted_app = create_app(settings_live_bg)
         with TestClient(restarted_app) as live_client:
+            login_live_test_client(live_client, restarted_app)
             deadline = time.monotonic() + 12.0
             row4_synced = False
             while time.monotonic() < deadline:
@@ -5881,6 +5915,7 @@ def test_live_mongodb_task11_scheduled_full_and_incremental_sync() -> None:
         )
         app = create_app(settings)
         with TestClient(app) as client:
+            login_live_test_client(client, app)
             pg_conn = client.post(
                 "/api/v1/connections",
                 json=_parse_pg_connection_payload(_TEST_DB_URL, f"T11 MongoPG {tag}"),
@@ -6105,6 +6140,7 @@ def test_live_postgresql_16_task11_global_concurrency_admission_control() -> Non
 
     try:
         with TestClient(app) as client:
+            login_live_test_client(client, app)
             src_conn = client.post(
                 "/api/v1/connections",
                 json=_parse_pg_connection_payload(_TEST_DB_URL, f"Conc Src {pg_schema}"),
@@ -6342,6 +6378,7 @@ def test_live_postgresql_16_task11_lease_ownership_and_crash_boundaries() -> Non
     try:
         with TestClient(app) as client:
             assert client.portal is not None
+            login_live_test_client(client, app)
             src_conn = client.post(
                 "/api/v1/connections",
                 json=_parse_pg_connection_payload(_TEST_DB_URL, f"Crash Src {pg_schema}"),
@@ -6877,6 +6914,7 @@ def test_live_postgresql_16_task11_schedule_mutation_races() -> None:
     try:
         with TestClient(app) as client:
             assert client.portal is not None
+            login_live_test_client(client, app)
             src_c = client.post(
                 "/api/v1/connections",
                 json=_parse_pg_connection_payload(_TEST_DB_URL, f"Race Src {pg_schema}"),
@@ -7199,6 +7237,7 @@ def test_live_connectors_task11_pg_and_mongo_full_and_incremental_plus_blocked()
         app = create_app(settings)
         with TestClient(app) as client:
             assert client.portal is not None
+            login_live_test_client(client, app)
             pg_conn = client.post(
                 "/api/v1/connections",
                 json=_parse_pg_connection_payload(_TEST_DB_URL, f"Conn PG {tag}"),
@@ -7519,6 +7558,7 @@ def test_live_postgresql_16_task12_lease_renewal_stale_fence_and_recovery_admiss
     try:
         with TestClient(app) as client:
             assert client.portal is not None
+            login_live_test_client(client, app)
             src_c = client.post(
                 "/api/v1/connections",
                 json=_parse_pg_connection_payload(_TEST_DB_URL, f"T12 Src {pg_schema}"),
@@ -7774,6 +7814,7 @@ def test_live_postgresql_16_task12_multiprocess_execution_and_sigkill_recovery()
     app = create_app(settings)
     try:
         with TestClient(app) as client:
+            login_live_test_client(client, app)
             src_c = client.post(
                 "/api/v1/connections",
                 json=_parse_pg_connection_payload(_TEST_DB_URL, f"MP Src {pg_schema}"),
@@ -8006,9 +8047,9 @@ def test_live_postgresql_16_task12_migrations_and_backup_restore(tmp_path: Path)
             try:
                 r1, r2 = MigrationRunner(m1), MigrationRunner(m2)
                 res1, res2 = await asyncio.gather(r1.apply_pending(), r2.apply_pending())
-                assert len(res1) + len(res2) == 12
+                assert len(res1) + len(res2) == 13
                 st = await r1.status()
-                assert st.current_version == "0012"
+                assert st.current_version == "0013"
             finally:
                 await asyncio.gather(m1.shutdown(), m2.shutdown())
 
@@ -8030,6 +8071,7 @@ def test_live_postgresql_16_task12_migrations_and_backup_restore(tmp_path: Path)
             )
         )
         with TestClient(app_a) as client_a:
+            login_live_test_client(client_a, app_a)
             c_src = client_a.post(
                 "/api/v1/connections",
                 json=_parse_pg_connection_payload(url_a, "Backup Src PG"),
@@ -8134,6 +8176,7 @@ def test_live_postgresql_16_task12_migrations_and_backup_restore(tmp_path: Path)
             )
         )
         with TestClient(app_b) as client_b:
+            login_live_test_client(client_b, app_b)
             assert client_b.get(f"/api/v1/pipelines/{pipe['id']}").status_code == 200
             assert client_b.get(f"/api/v1/runs/{run1['id']}/logs").json()["total"] >= 1
             assert client_b.get(f"/api/v1/pipelines/{pipe['id']}/schedule").status_code == 200
@@ -8194,6 +8237,7 @@ def test_live_postgresql_16_task12_restore_safety_and_startup_isolation(tmp_path
             )
         )
         with TestClient(app_a) as client_a:
+            login_live_test_client(client_a, app_a)
             c_src = client_a.post(
                 "/api/v1/connections",
                 json=_parse_pg_connection_payload(url_src, "RS Src PG"),
@@ -8447,6 +8491,7 @@ def test_live_postgresql_16_task12_restore_safety_and_startup_isolation(tmp_path
                 )
             )
             with TestClient(app_verify) as client_v:
+                login_live_test_client(client_v, app_verify)
                 r1 = client_v.get(f"/api/v1/runs/{running_id}").json()
                 r2 = client_v.get(f"/api/v1/runs/{pending_id}").json()
                 assert r1["status"] == "intervention_required"
@@ -8485,6 +8530,7 @@ def test_live_postgresql_16_task12_restore_safety_and_startup_isolation(tmp_path
             )
         )
         with TestClient(app_wrong) as client_w:
+            login_live_test_client(client_w, app_wrong)
             bad_test = client_w.post(f"/api/v1/connections/{c_src['id']}/test")
             assert bad_test.status_code >= 400
             assert _TEST_MASTER_KEY_B64 not in bad_test.text
@@ -8499,6 +8545,7 @@ def test_live_postgresql_16_task12_restore_safety_and_startup_isolation(tmp_path
             )
         )
         with TestClient(app_op) as client_op:
+            login_live_test_client(client_op, app_op)
             assert client_op.post(f"/api/v1/connections/{c_src['id']}/test").json()["status"] == (
                 "connected"
             )
@@ -8549,6 +8596,7 @@ def test_live_postgresql_16_task12_retention_protects_intervention_required() ->
     run_ids: list[str] = []
     try:
         with TestClient(app) as client:
+            login_live_test_client(client, app)
             c1 = client.post(
                 "/api/v1/connections",
                 json=_parse_pg_connection_payload(_TEST_DB_URL, f"Ret Src {pg_schema}"),
@@ -8799,6 +8847,7 @@ def test_live_postgresql_16_task12_write_inflight_renewal_and_singletx_rollback(
     try:
         with TestClient(app) as client:
             assert client.portal is not None
+            login_live_test_client(client, app)
             c1 = client.post(
                 "/api/v1/connections",
                 json=_parse_pg_connection_payload(_TEST_DB_URL, f"Wr Src {pg_schema}"),
@@ -9052,16 +9101,16 @@ def test_live_postgresql_16_task12_migration_upgrades_preserve_records(
                 first = await runner.apply_pending()
                 second = await runner.apply_pending()
                 st = await runner.status()
-                assert st.current_version == "0012"
+                assert st.current_version == "0013"
                 assert second == []
                 return [m.version for m in first], len(st.applied)
             finally:
                 await mgr.shutdown()
 
         applied_now, total_applied = asyncio.run(_upgrade_and_repeat())
-        expected_tail = [f"{v:04d}" for v in range(int(start_version) + 1, 13)]
+        expected_tail = [f"{v:04d}" for v in range(int(start_version) + 1, 14)]
         assert applied_now == expected_tail
-        assert total_applied == 12
+        assert total_applied == 13
 
         # Verify preserved records & credentials after upgrade + app boot
         app_upg = create_app(
@@ -9073,6 +9122,7 @@ def test_live_postgresql_16_task12_migration_upgrades_preserve_records(
             )
         )
         with TestClient(app_upg) as client:
+            login_live_test_client(client, app_upg)
             assert client.get(f"/api/v1/connections/{conn_id}").json()["name"] == "PreUpgrade PG"
             assert client.get(f"/api/v1/pipelines/{pipe_id}").json()["name"] == "PreUpgrade Pipe"
             assert client.get(f"/api/v1/runs/{run_id}").json()["counters"]["rowsInserted"] == 42

@@ -8,7 +8,8 @@ _BEARER_RE = re.compile(r"\b(?:Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+", re.IGNORECA
 _KV_SECRET_RE = re.compile(
     r"\b(password|passwd|pwd|secret|token|api[_-]?key|x-api-key|bearerToken|authorization|"
     r"access[_-]?token|refresh[_-]?token|client[_-]?secret|connectionUri|dsn|conninfo|"
-    r"credential_encryption_keys)\s*[:=]\s*"
+    r"credential_encryption_keys|password[_-]?hash|token[_-]?digest|session[_-]?token|"
+    r"csrf[_-]?token|currentPassword|newPassword)\s*[:=]\s*"
     r'(?:"[^"]*"|\'[^\']*\'|[^\s,;\}\]]+)',
     re.IGNORECASE,
 )

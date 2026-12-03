@@ -8,9 +8,11 @@ import type {
   KnownConnectionTestErrorCode,
 } from '../types/connectionTest.ts'
 import {
+  buildAuthenticatedFetchInit,
   isAbortError,
   isPlainRecord,
   normalizeApiErrorCode,
+  notifyUnauthorizedIfNeeded,
   resolveTimeoutMs,
   sanitizeApiMessage,
 } from './apiClientUtils.ts'
@@ -292,16 +294,20 @@ async function executeConnectionTestFetch(
   options.signal?.addEventListener('abort', handleExternalAbort, { once: true })
 
   try {
-    const response = await fetcher(buildApiUrl(endpointPath), {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Accept: 'application/json',
-      },
-      body: serializedBody,
-      signal: controller.signal,
-    })
+    const response = await fetcher(
+      buildApiUrl(endpointPath),
+      buildAuthenticatedFetchInit({
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+        },
+        body: serializedBody,
+        signal: controller.signal,
+      }),
+    )
 
+    notifyUnauthorizedIfNeeded(response.status, endpointPath)
     const elapsedMs = measureDurationMs(startedAt)
 
     let parsedBody: unknown = null

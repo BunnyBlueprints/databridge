@@ -44,6 +44,8 @@ import {
 import { listPipelines } from '../services/pipelineService.ts'
 import { getSchedulerStatus } from '../services/scheduleService.ts'
 import { RunApiClientError } from '../services/runService.ts'
+import { useAuth } from '../components/auth/AuthContext.tsx'
+import { PERMISSIONS } from '../types/auth.ts'
 import type { ConnectorType } from '../types/dashboard.ts'
 import type {
   GlobalMonitoringMetricsResponse,
@@ -71,6 +73,8 @@ const DATE_PRESET_HOURS: Record<Exclude<DateWindowPreset, 'all'>, number> = {
 }
 
 export function RunMonitoringPage() {
+  const { hasPermission } = useAuth()
+  const canManageRetention = hasPermission(PERMISSIONS.MONITORING_RETENTION)
   const [windowHours, setWindowHours] = useState<number>(168)
   const [pipelineFilter, setPipelineFilter] = useState<string>('')
   const [statusFilter, setStatusFilter] = useState<SyncRunStatus | ''>('')
@@ -369,15 +373,17 @@ export function RunMonitoringPage() {
             <option value={720}>Metrics: Last 30d</option>
           </select>
 
-          <Button
-            variant="secondary"
-            size="sm"
-            onClick={() => setShowRetentionPanel((prev) => !prev)}
-            className="dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200"
-          >
-            <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-            <span>Log Retention</span>
-          </Button>
+          {canManageRetention && (
+            <Button
+              variant="secondary"
+              size="sm"
+              onClick={() => setShowRetentionPanel((prev) => !prev)}
+              className="dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200"
+            >
+              <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>Log Retention</span>
+            </Button>
+          )}
 
           <Button
             variant="secondary"
@@ -395,7 +401,7 @@ export function RunMonitoringPage() {
         </div>
       </div>
 
-      {showRetentionPanel && (
+      {canManageRetention && showRetentionPanel && (
         <Card className="border-zinc-200 dark:border-zinc-800 dark:bg-zinc-900">
           <CardHeader className="px-4 py-3 dark:border-zinc-800">
             <CardTitle className="dark:text-zinc-100">

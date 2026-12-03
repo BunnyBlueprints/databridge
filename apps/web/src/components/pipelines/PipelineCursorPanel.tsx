@@ -1,6 +1,8 @@
 import { AlertTriangle, Clock, Database, RotateCcw } from 'lucide-react'
 import { Link } from 'react-router-dom'
+import { PERMISSIONS } from '../../types/auth.ts'
 import type { PipelineRecord } from '../../types/pipeline.ts'
+import { useAuth } from '../auth/AuthContext.tsx'
 import { Badge } from '../ui/Badge.tsx'
 import { Button } from '../ui/Button.tsx'
 import { Card, CardContent, CardHeader, CardTitle } from '../ui/Card.tsx'
@@ -17,6 +19,8 @@ export function PipelineCursorPanel({
   isBusy = false,
   onResetCursorRequest,
 }: PipelineCursorPanelProps) {
+  const { hasPermission } = useAuth()
+  const canResetCursor = hasPermission(PERMISSIONS.CURSORS_RESET)
   if (pipeline.syncMode !== 'incremental') return null
 
   const cs = pipeline.cursorState ?? null
@@ -42,21 +46,23 @@ export function PipelineCursorPanel({
           )}
         </div>
 
-        <Button
-          variant="secondary"
-          size="sm"
-          disabled={isArchived || isBusy}
-          onClick={onResetCursorRequest}
-          title={
-            isArchived
-              ? 'Archived pipelines are immutable'
-              : 'Deliberately reset incremental cursor state'
-          }
-          className="text-amber-700 dark:border-zinc-700 dark:bg-zinc-900 dark:text-amber-400"
-        >
-          <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
-          <span>Reset Cursor…</span>
-        </Button>
+        {canResetCursor && (
+          <Button
+            variant="secondary"
+            size="sm"
+            disabled={isArchived || isBusy}
+            onClick={onResetCursorRequest}
+            title={
+              isArchived
+                ? 'Archived pipelines are immutable'
+                : 'Deliberately reset incremental cursor state'
+            }
+            className="text-amber-700 dark:border-zinc-700 dark:bg-zinc-900 dark:text-amber-400"
+          >
+            <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
+            <span>Reset Cursor…</span>
+          </Button>
+        )}
       </CardHeader>
 
       <CardContent className="space-y-3 p-4 text-xs">

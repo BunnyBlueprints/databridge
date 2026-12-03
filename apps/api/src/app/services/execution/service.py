@@ -716,10 +716,14 @@ class SyncExecutionService:
         self,
         run_id: str,
         payload: RecoverRunRequest | None = None,
+        *,
+        actor_user_id: str | None = None,
+        actor_label: str | None = None,
     ) -> SyncRunResponse:
         """Execute backend-validated operator recovery (safe resume/replay or abort)."""
         canonical_id = _parse_run_uuid(run_id)
         req = payload or RecoverRunRequest()
+        effective_actor = actor_label or req.actor or "operator"
         run = await self._sync_run_repo.get_by_id(canonical_id)
         if run is None:
             raise ConnectionApiError(
@@ -747,6 +751,7 @@ class SyncExecutionService:
                 return await self.cancel_run(
                     canonical_id,
                     reason=req.reason or "Aborted via operator recovery action.",
+                    actor_user_id=actor_user_id,
                 )
             counters = summarize_counters_only(checkpoints) if checkpoints else run.counters
             finalized = await self._sync_run_repo.finalize_run(
@@ -763,14 +768,14 @@ class SyncExecutionService:
                 cursor_advanced=False,
                 metadata_patch={
                     "interventionAction": "abort",
-                    "interventionActor": req.actor or "operator",
+                    "interventionActor": effective_actor,
                     "interventionReason": req.reason or "Aborted during manual intervention",
                 },
             )
             logger.info(
                 "Sync run aborted during intervention: run_id=%s actor=%s",
                 canonical_id,
-                req.actor or "operator",
+                effective_actor,
             )
             rec_abort = self._new_recorder(canonical_id, str(run.pipelineId))
             await rec_abort.init_sequence_from_db()
@@ -779,7 +784,7 @@ class SyncExecutionService:
                 event_code=EVENT_INTERVENTION_ABORTED,
                 phase="recovery",
                 message=req.reason or "Run intervention aborted safely by operator.",
-                context={"actor": req.actor or "operator"},
+                context={"actor": effective_actor},
                 flush_now=True,
             )
             return finalized or await self.get_run(canonical_id)
@@ -829,6 +834,8 @@ class SyncExecutionService:
             ),
             max_concurrent_executions=self._max_concurrent_executions,
             owner_instance_id=self._instance_id,
+            recovered_by_user_id=actor_user_id,
+            recovered_by_type="user" if actor_user_id else "system",
         )
         if claimed is None:
             raise ConnectionApiError(
@@ -867,7 +874,7 @@ class SyncExecutionService:
             counters=recovery.reconstructed_counters,
             idempotency_mode=prepared.idempotency.strategy,
             metadata_patch={
-                "lastManualRecoveryActor": req.actor or "operator",
+                "lastManualRecoveryActor": effective_actor,
                 "lastManualRecoveryReason": req.reason or "Manual safe resume",
             },
             lease_seconds=_ACTIVE_LEASE_SECONDS,
@@ -884,7 +891,7 @@ class SyncExecutionService:
                 f"#{recovery.last_committed_sequence}."
             ),
             context={
-                "actor": req.actor or "operator",
+                "actor": effective_actor,
                 "resumedFromCheckpointSeq": recovery.last_committed_sequence,
                 "recoveryCount": claimed.recoveryCount,
             },
@@ -925,6 +932,7 @@ class SyncExecutionService:
         run_id: str,
         *,
         reason: str | None = None,
+        actor_user_id: str | None = None,
     ) -> SyncRunResponse:
         """Request cooperative cancellation for a pending, active, or awaiting run."""
         canonical_id = _parse_run_uuid(run_id)
@@ -936,7 +944,9 @@ class SyncExecutionService:
                 http_status=status.HTTP_404_NOT_FOUND,
             )
 
-        updated = await self._sync_run_repo.request_cancel(canonical_id)
+        updated = await self._sync_run_repo.request_cancel(
+            canonical_id, cancelled_by_user_id=actor_user_id
+        )
         cancel_ev = self._active_cancel_events.get(canonical_id)
         if cancel_ev is not None:
             cancel_ev.set()
@@ -1063,6 +1073,8 @@ class SyncExecutionService:
         self,
         pipeline_id: str,
         payload: TriggerRunRequest | None = None,
+        *,
+        actor_user_id: str | None = None,
     ) -> SyncRunResponse:
         """Validate eligibility, snapshot pipeline config, persist pending run, and start."""
         req = payload or TriggerRunRequest()
@@ -1107,6 +1119,8 @@ class SyncExecutionService:
             idempotency_mode=prepared.idempotency.strategy,
             max_concurrent_executions=self._max_concurrent_executions,
             owner_instance_id=self._instance_id,
+            initiated_by_user_id=actor_user_id,
+            initiated_by_type="user" if actor_user_id else "system",
         )
         return await self.launch_persisted_run(
             created,

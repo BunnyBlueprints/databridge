@@ -33,7 +33,7 @@ DataBridge supports two modes:
 - **Stateless mode (default when `DATABASE_URL` is unset)**: Existing Task 03 connection testing (`POST /api/v1/connections/test`) works without a PostgreSQL database; `GET /health/db` returns `200` with `{"status": "disabled", "persistenceEnabled": false}`.
 - **Persistent mode (when `DATABASE_URL` is configured)**: Initializes an async `psycopg_pool.AsyncConnectionPool` via FastAPI lifespan, validates DB connectivity on startup, exposes readiness via `GET /health/db`, and enables persistent connection CRUD (`POST/GET/PUT/DELETE /api/v1/connections`) and saved testing (`POST /api/v1/connections/{connection_id}/test`).
 
-> **Deployment Security Boundary:** DataBridge does not yet implement user authentication or workspace RBAC. Never expose `/api/v1/connections*` publicly without an authenticated access-control boundary—UUIDs identify connections and do not provide authorization.
+> **Authentication & RBAC:** All operational endpoints require an authenticated `HttpOnly` server-side session and role permissions (`admin`, `operator`, `viewer`), with CSRF token + trusted `Origin` validation on unsafe requests. Initialize the first admin via `uv run python -m app.cli.users create-admin`. DataBridge uses a single-organization multi-user model (not SaaS multi-tenant isolation).
 
 ### Database Environment Variables
 
@@ -154,8 +154,7 @@ When `ENABLE_API_DOCS=true` (default):
 
 ## Current Capabilities & Boundaries
 
-- Persisted connectors (PG + AES-256-GCM credentials), schema discovery & drift tracking, field mappings, pipeline management, durable full & incremental sync execution (`PostgreSQL`, `MongoDB`), checkpoints/retries/recovery, structured execution monitoring logs/metrics, and recurring interval/cron scheduling (`pipeline_schedules`, `scheduled_execution_jobs`, `PipelineSchedulerService`) are active.
-- `MySQL`, `REST API`, `CSV`, and `JSON` connectors support connection testing and discovery only (`executionImplemented=false`). External queue brokers, DAG dependencies, and user auth/RBAC are not implemented yet.
+- **Current Boundaries**: `PostgreSQL` and `MongoDB` connectors support full-load/incremental execution, checkpoints/retries/recovery, scheduling, monitoring, and full Auth/RBAC (`0001..0013`). `MySQL`, `REST API`, `CSV`, and `JSON` connectors support connection testing and discovery only (`executionImplemented=false`). Distributed queue brokers, DAG dependencies, and SaaS multi-tenancy are not implemented.
 
 ## Tests & Lint
 

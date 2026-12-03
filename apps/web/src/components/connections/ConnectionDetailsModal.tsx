@@ -434,39 +434,31 @@ function ConnectionDetailsDialog({
         {/* Footer actions */}
         <div className="flex flex-wrap items-center justify-between gap-2 border-t border-zinc-200/80 bg-zinc-50/70 px-5 py-3 dark:border-zinc-800 dark:bg-zinc-950/60">
           <div className="flex flex-wrap items-center gap-2">
-            <Button
-              variant="secondary"
-              size="sm"
-              onClick={() => {
-                if (onEdit) {
+            {onEdit && (
+              <Button
+                variant="secondary"
+                size="sm"
+                onClick={() => {
                   onEdit(connection)
-                  return
-                }
-                setActionNotice(
-                  'Edit Connection is a UI placeholder. Updating saved connector settings requires backend integration.',
-                )
-              }}
-            >
-              <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
-              <span>Edit Connection</span>
-            </Button>
+                }}
+              >
+                <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>Edit Connection</span>
+              </Button>
+            )}
 
-            <Button
-              variant="secondary"
-              size="sm"
-              onClick={() => {
-                if (onTestConnection) {
+            {onTestConnection && (
+              <Button
+                variant="secondary"
+                size="sm"
+                onClick={() => {
                   onTestConnection(connection)
-                  return
-                }
-                setActionNotice(
-                  'Test Connection is not implemented yet. No live network or database check was performed.',
-                )
-              }}
-            >
-              <PlugZap className="h-3.5 w-3.5" aria-hidden="true" />
-              <span>Test Connection</span>
-            </Button>
+                }}
+              >
+                <PlugZap className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>Test Connection</span>
+              </Button>
+            )}
           </div>
 
           <Button variant="primary" size="sm" onClick={onClose}>

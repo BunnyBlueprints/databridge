@@ -192,6 +192,9 @@ class PipelineScheduleResponse(BaseModel):
     skippedOccurrenceCount: int = Field(default=0, ge=0)
     scheduleVersion: int = Field(ge=1)
     description: str
+    createdByUserId: UUID | None = None
+    updatedByUserId: UUID | None = None
+    updatedByEmail: str | None = None
     createdAt: datetime
     updatedAt: datetime
 

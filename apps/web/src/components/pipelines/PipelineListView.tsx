@@ -16,11 +16,13 @@ import {
   X,
 } from 'lucide-react'
 import type { Connection } from '../../types/connection.ts'
+import { PERMISSIONS } from '../../types/auth.ts'
 import type {
   ConnectorCapability,
   PipelineRecord,
   PipelineStatus,
 } from '../../types/pipeline.ts'
+import { useAuth } from '../auth/AuthContext.tsx'
 import { Badge } from '../ui/Badge.tsx'
 import { Button } from '../ui/Button.tsx'
 import { Card, CardContent, CardHeader } from '../ui/Card.tsx'
@@ -116,6 +118,9 @@ export function PipelineListView({
   onRunPipeline,
   onArchiveRequest,
 }: PipelineListViewProps) {
+  const { hasPermission } = useAuth()
+  const canWritePipelines = hasPermission(PERMISSIONS.PIPELINES_WRITE)
+  const canRunPipelines = hasPermission(PERMISSIONS.RUNS_EXECUTE)
   const connectionById = new Map(connections.map((c) => [c.id, c]))
   const capByType = new Map(capabilities.map((c) => [c.connectorType, c]))
   const hasFilters =
@@ -158,10 +163,12 @@ export function PipelineListView({
             />
             <span>Refresh</span>
           </Button>
-          <Button variant="primary" size="sm" onClick={onCreateNew}>
-            <Plus className="h-3.5 w-3.5" aria-hidden="true" />
-            <span>New Pipeline</span>
-          </Button>
+          {canWritePipelines && (
+            <Button variant="primary" size="sm" onClick={onCreateNew}>
+              <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>New Pipeline</span>
+            </Button>
+          )}
         </div>
       </div>
 
@@ -527,27 +534,28 @@ export function PipelineListView({
                     </div>
 
                     <div className="flex shrink-0 flex-wrap items-center gap-1.5">
-                      {(() => {
-                        const runElig = evaluatePipelineRunEligibility(
-                          pipeline,
-                          capByType,
-                        )
-                        return (
-                          <Button
-                            variant="primary"
-                            size="sm"
-                            disabled={!runElig.canRun || isBusy}
-                            onClick={() => onRunPipeline(pipeline)}
-                            title={
-                              runElig.reason ??
-                              'Execute a manual full-load sync run'
-                            }
-                          >
-                            <Play className="h-3.5 w-3.5" aria-hidden="true" />
-                            <span>Run</span>
-                          </Button>
-                        )
-                      })()}
+                      {canRunPipelines &&
+                        (() => {
+                          const runElig = evaluatePipelineRunEligibility(
+                            pipeline,
+                            capByType,
+                          )
+                          return (
+                            <Button
+                              variant="primary"
+                              size="sm"
+                              disabled={!runElig.canRun || isBusy}
+                              onClick={() => onRunPipeline(pipeline)}
+                              title={
+                                runElig.reason ??
+                                'Execute a manual full-load sync run'
+                              }
+                            >
+                              <Play className="h-3.5 w-3.5" aria-hidden="true" />
+                              <span>Run</span>
+                            </Button>
+                          )
+                        })()}
 
                       <Button
                         variant="secondary"
@@ -559,76 +567,82 @@ export function PipelineListView({
                         <span>View</span>
                       </Button>
 
-                      <Button
-                        variant="secondary"
-                        size="sm"
-                        disabled={isArchived || isBusy}
-                        onClick={() => onEditPipeline(pipeline)}
-                        title={
-                          isArchived
-                            ? 'Archived pipelines are immutable'
-                            : 'Edit pipeline configuration'
-                        }
-                        className="dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200"
-                      >
-                        <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
-                        <span>Edit</span>
-                      </Button>
+                      {canWritePipelines && (
+                        <>
+                          <Button
+                            variant="secondary"
+                            size="sm"
+                            disabled={isArchived || isBusy}
+                            onClick={() => onEditPipeline(pipeline)}
+                            title={
+                              isArchived
+                                ? 'Archived pipelines are immutable'
+                                : 'Edit pipeline configuration'
+                            }
+                            className="dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200"
+                          >
+                            <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
+                            <span>Edit</span>
+                          </Button>
 
-                      <Button
-                        variant="secondary"
-                        size="sm"
-                        disabled={isArchived || isBusy}
-                        onClick={() => onValidatePipeline(pipeline)}
-                        title={
-                          isArchived
-                            ? 'Archived pipelines cannot be validated'
-                            : 'Run authoritative backend validation'
-                        }
-                        className="dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200"
-                      >
-                        <ShieldCheck
-                          className="h-3.5 w-3.5"
-                          aria-hidden="true"
-                        />
-                        <span>Validate</span>
-                      </Button>
+                          <Button
+                            variant="secondary"
+                            size="sm"
+                            disabled={isArchived || isBusy}
+                            onClick={() => onValidatePipeline(pipeline)}
+                            title={
+                              isArchived
+                                ? 'Archived pipelines cannot be validated'
+                                : 'Run authoritative backend validation'
+                            }
+                            className="dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200"
+                          >
+                            <ShieldCheck
+                              className="h-3.5 w-3.5"
+                              aria-hidden="true"
+                            />
+                            <span>Validate</span>
+                          </Button>
 
-                      <Button
-                        variant="secondary"
-                        size="sm"
-                        disabled={cannotEnableDirectly}
-                        onClick={() => onToggleEnabled(pipeline)}
-                        title={
-                          isArchived
-                            ? 'Archived pipelines cannot be enabled or disabled'
-                            : pipeline.status === 'invalid'
-                              ? 'Fix validation issues and validate before enabling'
-                              : pipeline.isEnabled
-                                ? 'Disable pipeline'
-                                : 'Enable pipeline'
-                        }
-                        className="dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200"
-                      >
-                        <Power className="h-3.5 w-3.5" aria-hidden="true" />
-                        <span>{pipeline.isEnabled ? 'Disable' : 'Enable'}</span>
-                      </Button>
+                          <Button
+                            variant="secondary"
+                            size="sm"
+                            disabled={cannotEnableDirectly}
+                            onClick={() => onToggleEnabled(pipeline)}
+                            title={
+                              isArchived
+                                ? 'Archived pipelines cannot be enabled or disabled'
+                                : pipeline.status === 'invalid'
+                                  ? 'Fix validation issues and validate before enabling'
+                                  : pipeline.isEnabled
+                                    ? 'Disable pipeline'
+                                    : 'Enable pipeline'
+                            }
+                            className="dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200"
+                          >
+                            <Power className="h-3.5 w-3.5" aria-hidden="true" />
+                            <span>
+                              {pipeline.isEnabled ? 'Disable' : 'Enable'}
+                            </span>
+                          </Button>
 
-                      <Button
-                        variant="ghost"
-                        size="sm"
-                        disabled={isArchived || isBusy}
-                        onClick={() => onArchiveRequest(pipeline)}
-                        title={
-                          isArchived
-                            ? 'Pipeline is already archived'
-                            : 'Archive pipeline permanently'
-                        }
-                        className="text-amber-700 hover:bg-amber-50 hover:text-amber-800 dark:text-amber-400 dark:hover:bg-amber-950/30"
-                      >
-                        <Archive className="h-3.5 w-3.5" aria-hidden="true" />
-                        <span>Archive</span>
-                      </Button>
+                          <Button
+                            variant="ghost"
+                            size="sm"
+                            disabled={isArchived || isBusy}
+                            onClick={() => onArchiveRequest(pipeline)}
+                            title={
+                              isArchived
+                                ? 'Pipeline is already archived'
+                                : 'Archive pipeline permanently'
+                            }
+                            className="text-amber-700 hover:bg-amber-50 hover:text-amber-800 dark:text-amber-400 dark:hover:bg-amber-950/30"
+                          >
+                            <Archive className="h-3.5 w-3.5" aria-hidden="true" />
+                            <span>Archive</span>
+                          </Button>
+                        </>
+                      )}
                     </div>
                   </div>
                 )

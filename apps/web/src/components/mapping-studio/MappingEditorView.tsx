@@ -18,6 +18,8 @@ import {
   Trash2,
 } from 'lucide-react'
 import { Link } from 'react-router-dom'
+import { PERMISSIONS } from '../../types/auth.ts'
+import { useAuth } from '../auth/AuthContext.tsx'
 import {
   createMapping,
   getMapping,
@@ -127,6 +129,7 @@ export function MappingEditorView({
   onBackToList,
   onMappingSaved,
 }: MappingEditorViewProps) {
+  const { hasPermission } = useAuth()
   const [savedMapping, setSavedMapping] = useState<MappingRecord | null>(
     initialMapping,
   )
@@ -867,6 +870,7 @@ export function MappingEditorView({
           </div>
         </div>
 
+        {hasPermission(PERMISSIONS.MAPPINGS_WRITE) && (
         <div className="flex flex-wrap items-center gap-2">
           <Button
             variant="primary"
@@ -900,6 +904,7 @@ export function MappingEditorView({
             <span>Validate Mapping</span>
           </Button>
         </div>
+        )}
       </div>
 
       {/* Feedback / Conflict banners */}
@@ -1385,7 +1390,8 @@ export function MappingEditorView({
       </div>
 
       {/* Rule Composer */}
-      <Card className="dark:border-zinc-800 dark:bg-zinc-900">
+      {hasPermission('mappings:write') && (
+        <Card className="dark:border-zinc-800 dark:bg-zinc-900">
         <CardHeader className="px-4 py-3 dark:border-zinc-800">
           <div className="flex w-full items-center justify-between gap-2">
             <CardTitle className="flex items-center gap-2 text-sm dark:text-zinc-100">
@@ -1729,6 +1735,7 @@ export function MappingEditorView({
           </div>
         </CardContent>
       </Card>
+      )}
 
       {/* Ordered Rules List */}
       <Card className="dark:border-zinc-800 dark:bg-zinc-900">
@@ -1800,42 +1807,44 @@ export function MappingEditorView({
                     </div>
                   </div>
 
-                  <div className="flex items-center gap-1">
-                    <button
-                      type="button"
-                      disabled={index === 0}
-                      onClick={() => handleMoveRule(index, -1)}
-                      aria-label={`Move rule ${index + 1} up`}
-                      className="inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded border border-zinc-200 text-zinc-600 hover:bg-zinc-100 disabled:cursor-not-allowed disabled:opacity-40 dark:border-zinc-700 dark:text-zinc-300 dark:hover:bg-zinc-800"
-                    >
-                      <ArrowUp className="h-3.5 w-3.5" aria-hidden="true" />
-                    </button>
-                    <button
-                      type="button"
-                      disabled={index === form.rules.length - 1}
-                      onClick={() => handleMoveRule(index, 1)}
-                      aria-label={`Move rule ${index + 1} down`}
-                      className="inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded border border-zinc-200 text-zinc-600 hover:bg-zinc-100 disabled:cursor-not-allowed disabled:opacity-40 dark:border-zinc-700 dark:text-zinc-300 dark:hover:bg-zinc-800"
-                    >
-                      <ArrowDown className="h-3.5 w-3.5" aria-hidden="true" />
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => handleStartEditRule(rule)}
-                      aria-label={`Edit rule ${index + 1}`}
-                      className="inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded border border-zinc-200 text-zinc-600 hover:bg-zinc-100 dark:border-zinc-700 dark:text-zinc-300 dark:hover:bg-zinc-800"
-                    >
-                      <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => handleRemoveRule(rule.localKey)}
-                      aria-label={`Remove rule ${index + 1}`}
-                      className="inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded border border-zinc-200 text-rose-600 hover:bg-rose-50 dark:border-zinc-700 dark:text-rose-400 dark:hover:bg-rose-950/30"
-                    >
-                      <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-                    </button>
-                  </div>
+                  {hasPermission('mappings:write') && (
+                    <div className="flex items-center gap-1">
+                      <button
+                        type="button"
+                        disabled={index === 0}
+                        onClick={() => handleMoveRule(index, -1)}
+                        aria-label={`Move rule ${index + 1} up`}
+                        className="inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded border border-zinc-200 text-zinc-600 hover:bg-zinc-100 disabled:cursor-not-allowed disabled:opacity-40 dark:border-zinc-700 dark:text-zinc-300 dark:hover:bg-zinc-800"
+                      >
+                        <ArrowUp className="h-3.5 w-3.5" aria-hidden="true" />
+                      </button>
+                      <button
+                        type="button"
+                        disabled={index === form.rules.length - 1}
+                        onClick={() => handleMoveRule(index, 1)}
+                        aria-label={`Move rule ${index + 1} down`}
+                        className="inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded border border-zinc-200 text-zinc-600 hover:bg-zinc-100 disabled:cursor-not-allowed disabled:opacity-40 dark:border-zinc-700 dark:text-zinc-300 dark:hover:bg-zinc-800"
+                      >
+                        <ArrowDown className="h-3.5 w-3.5" aria-hidden="true" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleStartEditRule(rule)}
+                        aria-label={`Edit rule ${index + 1}`}
+                        className="inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded border border-zinc-200 text-zinc-600 hover:bg-zinc-100 dark:border-zinc-700 dark:text-zinc-300 dark:hover:bg-zinc-800"
+                      >
+                        <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleRemoveRule(rule.localKey)}
+                        aria-label={`Remove rule ${index + 1}`}
+                        className="inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded border border-zinc-200 text-rose-600 hover:bg-rose-50 dark:border-zinc-700 dark:text-rose-400 dark:hover:bg-rose-950/30"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                      </button>
+                    </div>
+                  )}
                 </li>
               ))}
             </ul>

@@ -187,34 +187,42 @@ export function ConnectionCard({
                     <Eye className="h-3.5 w-3.5 text-zinc-400" aria-hidden="true" />
                     <span>View details</span>
                   </button>
-                  <button
-                    type="button"
-                    role="menuitem"
-                    onClick={() => handleAction('edit')}
-                    className="flex w-full cursor-pointer items-center gap-2 rounded px-2.5 py-1.5 text-left text-xs text-zinc-700 transition-colors hover:bg-zinc-100 hover:text-zinc-900 dark:text-zinc-200 dark:hover:bg-zinc-800 dark:hover:text-white"
-                  >
-                    <Pencil className="h-3.5 w-3.5 text-zinc-400" aria-hidden="true" />
-                    <span>Edit</span>
-                  </button>
-                  <button
-                    type="button"
-                    role="menuitem"
-                    onClick={() => handleAction('test')}
-                    className="flex w-full cursor-pointer items-center gap-2 rounded px-2.5 py-1.5 text-left text-xs text-zinc-700 transition-colors hover:bg-zinc-100 hover:text-zinc-900 dark:text-zinc-200 dark:hover:bg-zinc-800 dark:hover:text-white"
-                  >
-                    <PlugZap className="h-3.5 w-3.5 text-zinc-400" aria-hidden="true" />
-                    <span>Test connection</span>
-                  </button>
-                  <div className="my-1 border-t border-zinc-100 dark:border-zinc-800" />
-                  <button
-                    type="button"
-                    role="menuitem"
-                    onClick={() => handleAction('delete')}
-                    className="flex w-full cursor-pointer items-center gap-2 rounded px-2.5 py-1.5 text-left text-xs text-rose-700 transition-colors hover:bg-rose-50 dark:text-rose-400 dark:hover:bg-rose-950/40"
-                  >
-                    <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-                    <span>Delete</span>
-                  </button>
+                  {onEdit && (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => handleAction('edit')}
+                      className="flex w-full cursor-pointer items-center gap-2 rounded px-2.5 py-1.5 text-left text-xs text-zinc-700 transition-colors hover:bg-zinc-100 hover:text-zinc-900 dark:text-zinc-200 dark:hover:bg-zinc-800 dark:hover:text-white"
+                    >
+                      <Pencil className="h-3.5 w-3.5 text-zinc-400" aria-hidden="true" />
+                      <span>Edit</span>
+                    </button>
+                  )}
+                  {onTestConnection && (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => handleAction('test')}
+                      className="flex w-full cursor-pointer items-center gap-2 rounded px-2.5 py-1.5 text-left text-xs text-zinc-700 transition-colors hover:bg-zinc-100 hover:text-zinc-900 dark:text-zinc-200 dark:hover:bg-zinc-800 dark:hover:text-white"
+                    >
+                      <PlugZap className="h-3.5 w-3.5 text-zinc-400" aria-hidden="true" />
+                      <span>Test connection</span>
+                    </button>
+                  )}
+                  {onDelete && (
+                    <>
+                      <div className="my-1 border-t border-zinc-100 dark:border-zinc-800" />
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => handleAction('delete')}
+                        className="flex w-full cursor-pointer items-center gap-2 rounded px-2.5 py-1.5 text-left text-xs text-rose-700 transition-colors hover:bg-rose-50 dark:text-rose-400 dark:hover:bg-rose-950/40"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                        <span>Delete</span>
+                      </button>
+                    </>
+                  )}
                 </div>
               )}
             </div>

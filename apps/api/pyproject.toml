@@ -5,6 +5,7 @@ description = "DataBridge backend API for connection testing and integration man
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
+  "argon2-cffi>=25.1.0",
   "croniter>=7.0.0",
   "cryptography>=43.0.0",
   "dnspython>=2.6.0",

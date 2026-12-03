@@ -5,6 +5,8 @@ from typing import Annotated
 
 from fastapi import APIRouter, Body, Depends, Query, Request, status
 
+from app.api.dependencies.auth import get_auth_service, require_permission
+from app.core.authz import PERM_MONITORING_READ, PERM_MONITORING_RETENTION
 from app.schemas.connection_test import ConnectorType
 from app.schemas.connections import ApiErrorResponse
 from app.schemas.monitoring import (
@@ -21,6 +23,7 @@ from app.schemas.monitoring import (
 )
 from app.schemas.pipelines import PipelineSyncMode
 from app.schemas.sync_runs import SyncRunListResponse, SyncRunStatus, SyncRunTriggerType
+from app.services.auth_service import AuthenticatedActor, AuthService
 from app.services.monitoring import MonitoringService
 
 router = APIRouter(tags=["Monitoring"])
@@ -54,6 +57,7 @@ async def list_global_runs(
     sort_order: Annotated[SortOrder, Query(alias="sortOrder")] = "desc",
     limit: Annotated[int, Query(ge=1, le=200)] = 50,
     offset: Annotated[int, Query(ge=0)] = 0,
+    _actor: AuthenticatedActor = Depends(require_permission(PERM_MONITORING_READ)),  # noqa: B008
     service: MonitoringService = Depends(get_monitoring_service),  # noqa: B008
 ) -> SyncRunListResponse:
     """Return global paginated execution run history across pipelines."""
@@ -85,6 +89,7 @@ async def list_global_runs(
 )
 async def get_run_detail(
     run_id: str,
+    _actor: AuthenticatedActor = Depends(require_permission(PERM_MONITORING_READ)),  # noqa: B008
     service: MonitoringService = Depends(get_monitoring_service),  # noqa: B008
 ) -> SyncRunDetailResponse:
     """Return integrated diagnostic detail for one execution run."""
@@ -111,6 +116,7 @@ async def list_run_logs(
     q: Annotated[str | None, Query(max_length=120)] = None,
     limit: Annotated[int, Query(ge=1, le=200)] = 100,
     offset: Annotated[int, Query(ge=0)] = 0,
+    _actor: AuthenticatedActor = Depends(require_permission(PERM_MONITORING_READ)),  # noqa: B008
     service: MonitoringService = Depends(get_monitoring_service),  # noqa: B008
 ) -> SyncExecutionLogListResponse:
     """Return filtered, chronologically ordered structured execution logs for a run."""
@@ -138,6 +144,7 @@ async def list_run_logs(
 )
 async def get_run_metrics(
     run_id: str,
+    _actor: AuthenticatedActor = Depends(require_permission(PERM_MONITORING_READ)),  # noqa: B008
     service: MonitoringService = Depends(get_monitoring_service),  # noqa: B008
 ) -> SyncRunMetricsResponse:
     """Return calculated timing and throughput metrics for one sync run."""
@@ -158,6 +165,7 @@ async def get_run_metrics(
 async def get_pipeline_metrics(
     pipeline_id: str,
     window_hours: Annotated[int, Query(alias="windowHours", ge=1, le=2160)] = 168,
+    _actor: AuthenticatedActor = Depends(require_permission(PERM_MONITORING_READ)),  # noqa: B008
     service: MonitoringService = Depends(get_monitoring_service),  # noqa: B008
 ) -> PipelineMetricsResponse:
     """Return status breakdown, rates, duration percentiles, and trends for one pipeline."""
@@ -180,6 +188,7 @@ async def get_global_monitoring_metrics(
     connector_type: Annotated[ConnectorType | None, Query(alias="connectorType")] = None,
     sync_mode: Annotated[PipelineSyncMode | None, Query(alias="syncMode")] = None,
     trigger_type: Annotated[SyncRunTriggerType | None, Query(alias="triggerType")] = None,
+    _actor: AuthenticatedActor = Depends(require_permission(PERM_MONITORING_READ)),  # noqa: B008
     service: MonitoringService = Depends(get_monitoring_service),  # noqa: B008
 ) -> GlobalMonitoringMetricsResponse:
     """Return aggregated run metrics across pipelines inside a bounded time window."""
@@ -204,7 +213,25 @@ async def get_global_monitoring_metrics(
 )
 async def cleanup_execution_logs(
     payload: LogRetentionCleanupRequest | None = Body(default=None),  # noqa: B008
+    actor: AuthenticatedActor = Depends(require_permission(PERM_MONITORING_RETENTION)),  # noqa: B008
     service: MonitoringService = Depends(get_monitoring_service),  # noqa: B008
+    auth_service: AuthService = Depends(get_auth_service),  # noqa: B008
 ) -> LogRetentionCleanupResponse:
     """Delete bounded batches of expired terminal-run logs without touching active runs."""
-    return await service.cleanup_expired_logs(payload)
+    result = await service.cleanup_expired_logs(payload)
+    await auth_service.record_audit_best_effort(
+        actor_user_id=actor.user_id_str,
+        actor_email=actor.user.email,
+        actor_type="user",
+        event_type="monitoring.retention_cleanup",
+        target_resource_type="execution_logs",
+        target_resource_id=None,
+        outcome="success",
+        context={
+            "dryRun": result.dryRun,
+            "retentionDays": result.retentionDays,
+            "eligibleCount": result.eligibleCount,
+            "deletedCount": result.deletedCount,
+        },
+    )
+    return result

@@ -78,6 +78,14 @@ _UNIQUE_CONSTRAINT_MESSAGES: dict[str, tuple[str, str]] = {
         "INVALID_CONFIGURATION",
         "A discovered schema snapshot already exists for this connection.",
     ),
+    "uq_users_normalized_email": (
+        "DUPLICATE_USER_EMAIL",
+        "A user account with this email address already exists.",
+    ),
+    "uq_auth_sessions_token_digest": (
+        "SESSION_CONFLICT",
+        "Session token conflict detected.",
+    ),
 }
 
 _CONNECTION_IN_USE_CONSTRAINTS = frozenset(

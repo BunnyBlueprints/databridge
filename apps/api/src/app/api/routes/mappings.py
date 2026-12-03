@@ -4,6 +4,8 @@ from typing import Annotated
 
 from fastapi import APIRouter, Depends, Query, Request, Response, status
 
+from app.api.dependencies.auth import require_permission
+from app.core.authz import PERM_MAPPINGS_READ, PERM_MAPPINGS_WRITE
 from app.schemas.connections import ApiErrorResponse
 from app.schemas.mappings import (
     MappingCreate,
@@ -13,6 +15,7 @@ from app.schemas.mappings import (
     MappingUpdate,
     MappingValidationResponse,
 )
+from app.services.auth_service import AuthenticatedActor
 from app.services.mappings import MappingService
 
 router = APIRouter(prefix="/api/v1/mappings", tags=["Mappings"])
@@ -38,6 +41,7 @@ def get_mapping_service(request: Request) -> MappingService:
 )
 async def create_mapping(
     payload: MappingCreate,
+    _actor: AuthenticatedActor = Depends(require_permission(PERM_MAPPINGS_WRITE)),  # noqa: B008
     service: MappingService = Depends(get_mapping_service),  # noqa: B008
 ) -> MappingResponse:
     """Create a persistent mapping and its ordered field rules."""
@@ -58,6 +62,7 @@ async def create_mapping(
 )
 async def validate_mapping_definition_preview(
     payload: MappingCreate,
+    _actor: AuthenticatedActor = Depends(require_permission(PERM_MAPPINGS_WRITE)),  # noqa: B008
     service: MappingService = Depends(get_mapping_service),  # noqa: B008
 ) -> MappingValidationResponse:
     """Validate a supplied mapping definition against latest discovered schemas."""
@@ -81,6 +86,7 @@ async def list_mappings(
     q: Annotated[str | None, Query(max_length=120)] = None,
     limit: Annotated[int, Query(ge=1, le=200)] = 50,
     offset: Annotated[int, Query(ge=0)] = 0,
+    _actor: AuthenticatedActor = Depends(require_permission(PERM_MAPPINGS_READ)),  # noqa: B008
     service: MappingService = Depends(get_mapping_service),  # noqa: B008
 ) -> MappingListResponse:
     """List paginated field mappings with optional connection, status, and name filters."""
@@ -106,6 +112,7 @@ async def list_mappings(
 )
 async def get_mapping(
     mapping_id: str,
+    _actor: AuthenticatedActor = Depends(require_permission(PERM_MAPPINGS_READ)),  # noqa: B008
     service: MappingService = Depends(get_mapping_service),  # noqa: B008
 ) -> MappingResponse:
     """Retrieve one field mapping and its ordered rules by UUID."""
@@ -127,6 +134,7 @@ async def get_mapping(
 async def update_mapping(
     mapping_id: str,
     payload: MappingUpdate,
+    _actor: AuthenticatedActor = Depends(require_permission(PERM_MAPPINGS_WRITE)),  # noqa: B008
     service: MappingService = Depends(get_mapping_service),  # noqa: B008
 ) -> MappingResponse:
     """Update mapping metadata or object bindings and atomically replace ordered rules."""
@@ -148,6 +156,7 @@ async def update_mapping(
 )
 async def validate_saved_mapping(
     mapping_id: str,
+    _actor: AuthenticatedActor = Depends(require_permission(PERM_MAPPINGS_WRITE)),  # noqa: B008
     service: MappingService = Depends(get_mapping_service),  # noqa: B008
 ) -> MappingValidationResponse:
     """Evaluate a saved mapping against latest schemas and atomically persist its outcome."""
@@ -166,6 +175,7 @@ async def validate_saved_mapping(
 )
 async def delete_mapping(
     mapping_id: str,
+    _actor: AuthenticatedActor = Depends(require_permission(PERM_MAPPINGS_WRITE)),  # noqa: B008
     service: MappingService = Depends(get_mapping_service),  # noqa: B008
 ) -> Response:
     """Delete a saved mapping and cascade-delete its rules."""

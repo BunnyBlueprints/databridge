@@ -8,9 +8,11 @@ import type {
   UpdateMappingPayload,
 } from '../types/mapping.ts'
 import {
+  buildAuthenticatedFetchInit,
   isAbortError,
   isPlainRecord,
   normalizeApiErrorCode,
+  notifyUnauthorizedIfNeeded,
   resolveTimeoutMs,
   sanitizeApiMessage,
 } from './apiClientUtils.ts'
@@ -173,8 +175,12 @@ async function requestMappingJson<T>(
       fetchInit.body = JSON.stringify(init.bodyPayload)
     }
 
-    const response = await fetcher(buildApiUrl(path), fetchInit)
+    const response = await fetcher(
+      buildApiUrl(path),
+      buildAuthenticatedFetchInit(fetchInit),
+    )
     if (!response.ok) {
+      notifyUnauthorizedIfNeeded(response.status, path)
       await parseErrorAndThrow(response)
     }
 

@@ -21,12 +21,14 @@ import {
   listPipelineScheduleHistory,
   updatePipelineSchedule,
 } from '../../services/scheduleService.ts'
+import { PERMISSIONS } from '../../types/auth.ts'
 import type { PipelineRecord } from '../../types/pipeline.ts'
 import type {
   PipelineScheduleRecord,
   PipelineScheduleUpsertPayload,
   ScheduledExecutionJobRecord,
 } from '../../types/schedule.ts'
+import { useAuth } from '../auth/AuthContext.tsx'
 import { formatPipelineTimestamp } from './pipelineHelpers.ts'
 import { getRunStatusDisplay, getScheduledJobStatusDisplay } from './runHelpers.ts'
 import { ScheduleConfigForm } from '../scheduling/ScheduleConfigForm.tsx'
@@ -45,6 +47,8 @@ export function PipelineSchedulePanel({
   refreshSignal = 0,
   onScheduleChanged,
 }: PipelineSchedulePanelProps) {
+  const { hasPermission } = useAuth()
+  const canWriteSchedules = hasPermission(PERMISSIONS.SCHEDULES_WRITE)
   const [schedule, setSchedule] = useState<PipelineScheduleRecord | null>(null)
   const [notConfigured, setNotConfigured] = useState<boolean>(false)
   const [isLoading, setIsLoading] = useState<boolean>(true)
@@ -232,7 +236,7 @@ export function PipelineSchedulePanel({
             <span>{showHistory ? 'Hide History' : 'Schedule History'}</span>
           </Button>
 
-          {!isArchived && !isEditing && (
+          {canWriteSchedules && !isArchived && !isEditing && (
             <Button
               variant="secondary"
               size="sm"
@@ -248,7 +252,7 @@ export function PipelineSchedulePanel({
             </Button>
           )}
 
-          {schedule && !isArchived && !isEditing && (
+          {canWriteSchedules && schedule && !isArchived && !isEditing && (
             <>
               <Button
                 variant="secondary"

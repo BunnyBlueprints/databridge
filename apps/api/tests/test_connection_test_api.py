@@ -33,7 +33,9 @@ def _make_client(
     settings: Settings | None = None,
     registry: ConnectorTesterRegistry | None = None,
 ) -> TestClient:
-    app = create_app(settings=settings or Settings(), registry=registry)
+    from tests.auth_helpers import override_actor
+
+    app = override_actor(create_app(settings=settings or Settings(), registry=registry))
     return TestClient(app, raise_server_exceptions=False)
 
 

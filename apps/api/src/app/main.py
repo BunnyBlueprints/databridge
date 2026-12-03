@@ -13,6 +13,7 @@ from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
+from app.api.routes.auth import router as auth_router
 from app.api.routes.connections import router as connections_router
 from app.api.routes.health import router as health_router
 from app.api.routes.mappings import router as mappings_router
@@ -36,6 +37,7 @@ from app.core.errors import (
 from app.core.logging import configure_logging
 from app.db.errors import DatabaseError
 from app.db.pool import DatabaseManager
+from app.repositories.auth import AuthRepository, SecurityAuditRepository
 from app.repositories.checkpoints import SyncCheckpointRepository
 from app.repositories.connections import ConnectionRepository
 from app.repositories.credentials import CredentialRepository
@@ -48,6 +50,7 @@ from app.repositories.schedules import ScheduleRepository
 from app.repositories.schemas import SchemaRepository
 from app.repositories.sync_runs import SyncRunRepository
 from app.schemas.connections import ApiErrorResponse, ConnectionApiError
+from app.services.auth_service import AuthService
 from app.services.connection_service import ConnectionService
 from app.services.connection_test_service import ConnectionTestService
 from app.services.credential_encryption import (
@@ -91,8 +94,9 @@ Backend API for **DataBridge** persistent connection management and connectivity
 - Stateless transient testing (`POST /api/v1/connections/test`) for all six connector types.
 
 ### Deployment Security Boundary
-These endpoints must only be deployed behind an authenticated access-control boundary; UUIDs
-alone do not provide authorization or tenant isolation.
+All `/api/v1/*` endpoints enforce server-side session authentication, CSRF protection on
+state-changing requests, and role-based access control (`admin`, `operator`, `viewer`).
+Shared organizational RBAC does not provide multi-tenant workspace isolation.
 """.strip()
 
 
@@ -257,6 +261,13 @@ def create_app(
     execution_log_repo = SyncExecutionLogRepository(resolved_db_manager)
     monitoring_repo = MonitoringRepository(resolved_db_manager)
     schedule_repo = ScheduleRepository(resolved_db_manager)
+    auth_repo = AuthRepository(resolved_db_manager)
+    security_audit_repo = SecurityAuditRepository(resolved_db_manager)
+    auth_service = AuthService(
+        auth_repo=auth_repo,
+        audit_repo=security_audit_repo,
+        settings=resolved_settings,
+    )
     connection_service = ConnectionService(
         connection_repo=connection_repo,
         credential_repo=credential_repo,
@@ -360,6 +371,9 @@ def create_app(
     application.state.execution_log_repository = execution_log_repo
     application.state.monitoring_repository = monitoring_repo
     application.state.schedule_repository = schedule_repo
+    application.state.auth_repository = auth_repo
+    application.state.security_audit_repository = security_audit_repo
+    application.state.auth_service = auth_service
     application.state.connection_service = connection_service
     application.state.schema_discovery_service = schema_discovery_service
     application.state.mapping_service = mapping_service
@@ -375,9 +389,13 @@ def create_app(
     application.add_middleware(
         CORSMiddleware,
         allow_origins=resolved_settings.cors_allowed_origins,
-        allow_credentials=False,
-        allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
-        allow_headers=["Content-Type", "Accept"],
+        allow_credentials=True,
+        allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+        allow_headers=[
+            "Content-Type",
+            "Accept",
+            resolved_settings.auth_csrf_header_name,
+        ],
     )
 
     application.add_exception_handler(ConnectionApiError, connection_api_exception_handler)  # type: ignore[arg-type]
@@ -389,6 +407,7 @@ def create_app(
     application.add_exception_handler(Exception, unhandled_exception_handler)
 
     application.include_router(health_router)
+    application.include_router(auth_router)
     application.include_router(connections_router)
     application.include_router(schemas_router)
     application.include_router(mappings_router)

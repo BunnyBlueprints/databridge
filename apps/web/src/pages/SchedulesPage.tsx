@@ -29,6 +29,8 @@ import {
   CardTitle,
 } from '../components/ui/Card.tsx'
 import { RunApiClientError } from '../services/runService.ts'
+import { useAuth } from '../components/auth/AuthContext.tsx'
+import { PERMISSIONS } from '../types/auth.ts'
 import {
   disablePipelineSchedule,
   enablePipelineSchedule,
@@ -47,6 +49,8 @@ const PAGE_SIZE = 20
 const SCHEDULER_REFRESH_MS = 10_000
 
 export function SchedulesPage() {
+  const { hasPermission } = useAuth()
+  const canWriteSchedules = hasPermission(PERMISSIONS.SCHEDULES_WRITE)
   const [schedules, setSchedules] = useState<PipelineScheduleRecord[]>([])
   const [totalSchedules, setTotalSchedules] = useState<number>(0)
   const [jobs, setJobs] = useState<ScheduledExecutionJobRecord[]>([])
@@ -497,21 +501,23 @@ export function SchedulesPage() {
                         </td>
                         <td className="px-4 py-2.5 text-right">
                           <div className="inline-flex items-center gap-1.5">
-                            <Button
-                              variant="secondary"
-                              size="sm"
-                              disabled={togglingId === s.id}
-                              onClick={() => void handleToggle(s)}
-                              className="h-7 px-2 text-[11px] dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200"
-                            >
-                              <Power className="h-3 w-3" />
-                              <span>{s.isEnabled ? 'Disable' : 'Enable'}</span>
-                            </Button>
+                            {canWriteSchedules && (
+                              <Button
+                                variant="secondary"
+                                size="sm"
+                                disabled={togglingId === s.id}
+                                onClick={() => void handleToggle(s)}
+                                className="h-7 px-2 text-[11px] dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200"
+                              >
+                                <Power className="h-3 w-3" />
+                                <span>{s.isEnabled ? 'Disable' : 'Enable'}</span>
+                              </Button>
+                            )}
                             <Link
                               to={`/pipelines/${s.pipelineId}`}
                               className="inline-flex h-7 items-center rounded border border-zinc-200 px-2 text-[11px] font-medium text-zinc-700 hover:bg-zinc-100 dark:border-zinc-700 dark:text-zinc-200 dark:hover:bg-zinc-800"
                             >
-                              Manage
+                              {canWriteSchedules ? 'Manage' : 'View'}
                             </Link>
                           </div>
                         </td>

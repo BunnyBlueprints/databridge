@@ -13,6 +13,8 @@ import {
   Square,
 } from 'lucide-react'
 import { Link, useNavigate, useParams } from 'react-router-dom'
+import { useAuth } from '../components/auth/AuthContext.tsx'
+import { PERMISSIONS } from '../types/auth.ts'
 import { formatPipelineTimestamp } from '../components/pipelines/pipelineHelpers.ts'
 import {
   ACTIVE_RUN_POLL_INTERVAL_MS,
@@ -73,6 +75,9 @@ type RunDetailTab = 'overview' | 'metrics' | 'timeline' | 'logs' | 'checkpoints'
 export function PipelineRunDetailView() {
   const { runId } = useParams<{ runId: string }>()
   const navigate = useNavigate()
+  const { hasPermission } = useAuth()
+  const canRecoverRuns = hasPermission(PERMISSIONS.RUNS_RECOVER)
+  const canCancelRuns = hasPermission(PERMISSIONS.RUNS_CANCEL)
 
   const [run, setRun] = useState<SyncRunRecord | null>(null)
   const [detail, setDetail] = useState<SyncRunDetailResponse | null>(null)
@@ -301,6 +306,8 @@ export function PipelineRunDetailView() {
               {formatPipelineTimestamp(run.startedAt)} • Finished{' '}
               {formatPipelineTimestamp(run.finishedAt)} • Duration{' '}
               {formatRunDuration(run.durationMs)}
+              {(run.initiatedByEmail || run.initiatedByType) &&
+                ` • Initiated by ${run.initiatedByEmail ?? run.initiatedByType}`}
             </span>
           </p>
         </div>
@@ -319,7 +326,7 @@ export function PipelineRunDetailView() {
             />
             <span>Refresh</span>
           </Button>
-          {reliability?.canResume && (
+          {canRecoverRuns && reliability?.canResume && (
             <Button
               variant="primary"
               size="sm"
@@ -330,7 +337,7 @@ export function PipelineRunDetailView() {
               <span>{isRecovering ? 'Resuming…' : 'Resume Safe Replay'}</span>
             </Button>
           )}
-          {reliability?.canAbort && !active && (
+          {canRecoverRuns && reliability?.canAbort && !active && (
             <Button
               variant="secondary"
               size="sm"
@@ -342,7 +349,7 @@ export function PipelineRunDetailView() {
               <span>Abort Intervention</span>
             </Button>
           )}
-          {active && (
+          {canCancelRuns && active && (
             <Button
               variant="secondary"
               size="sm"

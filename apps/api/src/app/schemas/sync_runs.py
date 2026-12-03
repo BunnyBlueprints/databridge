@@ -156,6 +156,12 @@ class SyncRunResponse(BaseModel):
     scheduledJobId: UUID | None = None
     scheduledFor: datetime | None = None
     dispatchDelayMs: int | None = Field(default=None, ge=0)
+    initiatedByUserId: UUID | None = None
+    initiatedByType: Literal["user", "scheduler", "system"] | None = None
+    initiatedByEmail: str | None = None
+    cancelledByUserId: UUID | None = None
+    recoveredByUserId: UUID | None = None
+    recoveredByType: Literal["user", "system"] | None = None
     cancelRequestedAt: datetime | None = None
     startedAt: datetime | None = None
     finishedAt: datetime | None = None

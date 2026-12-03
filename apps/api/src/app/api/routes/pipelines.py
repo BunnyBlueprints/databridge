@@ -4,6 +4,8 @@ from typing import Annotated
 
 from fastapi import APIRouter, Body, Depends, Query, Request, status
 
+from app.api.dependencies.auth import get_auth_service, require_permission
+from app.core.authz import PERM_CURSORS_RESET, PERM_PIPELINES_READ, PERM_PIPELINES_WRITE
 from app.schemas.connections import ApiErrorResponse
 from app.schemas.pipelines import (
     ConnectorCapabilityListResponse,
@@ -17,6 +19,7 @@ from app.schemas.pipelines import (
     PipelineValidationResponse,
     ResetCursorRequest,
 )
+from app.services.auth_service import AuthenticatedActor, AuthService
 from app.services.pipelines import PipelineService
 
 router = APIRouter(prefix="/api/v1/pipelines", tags=["Pipelines"])
@@ -33,6 +36,7 @@ def get_pipeline_service(request: Request) -> PipelineService:
     summary="List connector capabilities supported for DataBridge pipelines",
 )
 async def get_connector_capabilities(
+    _actor: AuthenticatedActor = Depends(require_permission(PERM_PIPELINES_READ)),  # noqa: B008
     service: PipelineService = Depends(get_pipeline_service),  # noqa: B008
 ) -> ConnectorCapabilityListResponse:
     """Return authoritative connector read, write, incremental, and upsert capabilities."""
@@ -54,6 +58,7 @@ async def get_connector_capabilities(
 )
 async def create_pipeline(
     payload: PipelineCreate,
+    _actor: AuthenticatedActor = Depends(require_permission(PERM_PIPELINES_WRITE)),  # noqa: B008
     service: PipelineService = Depends(get_pipeline_service),  # noqa: B008
 ) -> PipelineResponse:
     """Persist a new draft pipeline linking source, destination, and mapping."""
@@ -80,6 +85,7 @@ async def list_pipelines(
     q: Annotated[str | None, Query(max_length=120)] = None,
     limit: Annotated[int, Query(ge=1, le=200)] = 50,
     offset: Annotated[int, Query(ge=0)] = 0,
+    _actor: AuthenticatedActor = Depends(require_permission(PERM_PIPELINES_READ)),  # noqa: B008
     service: PipelineService = Depends(get_pipeline_service),  # noqa: B008
 ) -> PipelineListResponse:
     """List saved pipelines with optional filters, search, and pagination."""
@@ -108,6 +114,7 @@ async def list_pipelines(
 )
 async def get_pipeline(
     pipeline_id: str,
+    _actor: AuthenticatedActor = Depends(require_permission(PERM_PIPELINES_READ)),  # noqa: B008
     service: PipelineService = Depends(get_pipeline_service),  # noqa: B008
 ) -> PipelineResponse:
     """Return full secret-free configuration and drift/validation status for a pipeline."""
@@ -129,6 +136,7 @@ async def get_pipeline(
 async def update_pipeline(
     pipeline_id: str,
     payload: PipelineUpdate,
+    _actor: AuthenticatedActor = Depends(require_permission(PERM_PIPELINES_WRITE)),  # noqa: B008
     service: PipelineService = Depends(get_pipeline_service),  # noqa: B008
 ) -> PipelineResponse:
     """Update pipeline fields partially with optimistic version locking."""
@@ -150,6 +158,7 @@ async def update_pipeline(
 async def validate_pipeline(
     pipeline_id: str,
     payload: Annotated[PipelineActionRequest | None, Body()] = None,
+    _actor: AuthenticatedActor = Depends(require_permission(PERM_PIPELINES_WRITE)),  # noqa: B008
     service: PipelineService = Depends(get_pipeline_service),  # noqa: B008
 ) -> PipelineValidationResponse:
     """Evaluate pipeline readiness on the backend and persist outcome atomically."""
@@ -175,6 +184,7 @@ async def validate_pipeline(
 async def enable_pipeline(
     pipeline_id: str,
     payload: Annotated[PipelineActionRequest | None, Body()] = None,
+    _actor: AuthenticatedActor = Depends(require_permission(PERM_PIPELINES_WRITE)),  # noqa: B008
     service: PipelineService = Depends(get_pipeline_service),  # noqa: B008
 ) -> PipelineResponse:
     """Enable a valid pipeline (transitions disabled -> draft requiring validation)."""
@@ -199,6 +209,7 @@ async def enable_pipeline(
 async def disable_pipeline(
     pipeline_id: str,
     payload: Annotated[PipelineActionRequest | None, Body()] = None,
+    _actor: AuthenticatedActor = Depends(require_permission(PERM_PIPELINES_WRITE)),  # noqa: B008
     service: PipelineService = Depends(get_pipeline_service),  # noqa: B008
 ) -> PipelineResponse:
     """Transition an active pipeline to disabled state."""
@@ -223,6 +234,7 @@ async def disable_pipeline(
 async def archive_pipeline(
     pipeline_id: str,
     payload: Annotated[PipelineActionRequest | None, Body()] = None,
+    _actor: AuthenticatedActor = Depends(require_permission(PERM_PIPELINES_WRITE)),  # noqa: B008
     service: PipelineService = Depends(get_pipeline_service),  # noqa: B008
 ) -> PipelineResponse:
     """Archive a pipeline permanently while preserving referential integrity."""
@@ -244,6 +256,7 @@ async def archive_pipeline(
 )
 async def get_pipeline_cursor(
     pipeline_id: str,
+    _actor: AuthenticatedActor = Depends(require_permission(PERM_PIPELINES_READ)),  # noqa: B008
     service: PipelineService = Depends(get_pipeline_service),  # noqa: B008
 ) -> PipelineCursorStateResponse:
     """Return authoritative incremental cursor progress for a pipeline."""
@@ -266,14 +279,27 @@ async def get_pipeline_cursor(
 async def reset_pipeline_cursor(
     pipeline_id: str,
     payload: Annotated[ResetCursorRequest | None, Body()] = None,
+    actor: AuthenticatedActor = Depends(require_permission(PERM_CURSORS_RESET)),  # noqa: B008
     service: PipelineService = Depends(get_pipeline_service),  # noqa: B008
+    auth_service: AuthService = Depends(get_auth_service),  # noqa: B008
 ) -> PipelineCursorStateResponse:
     """Deliberately clear committed incremental cursor progress under safety locks."""
-    return await service.reset_cursor_state(
+    result = await service.reset_cursor_state(
         pipeline_id,
         expected_version=payload.expectedVersion if payload is not None else None,
         reason=payload.reason if payload is not None else None,
     )
+    await auth_service.record_audit_best_effort(
+        actor_user_id=actor.user_id_str,
+        actor_email=actor.user.email,
+        actor_type="user",
+        event_type="pipeline.cursor_reset",
+        target_resource_type="pipeline",
+        target_resource_id=str(result.pipelineId),
+        outcome="success",
+        context={"reason": payload.reason if payload is not None else None},
+    )
+    return result
 
 
 @router.delete(
@@ -291,6 +317,7 @@ async def reset_pipeline_cursor(
 async def delete_or_archive_pipeline(
     pipeline_id: str,
     expected_version: Annotated[int | None, Query(alias="expectedVersion", ge=1)] = None,
+    _actor: AuthenticatedActor = Depends(require_permission(PERM_PIPELINES_WRITE)),  # noqa: B008
     service: PipelineService = Depends(get_pipeline_service),  # noqa: B008
 ) -> PipelineResponse:
     """Non-destructively archive the pipeline rather than hard-deleting audit references."""

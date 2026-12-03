@@ -299,7 +299,9 @@ def test_persistent_mode_requires_encryption_config_while_stateless_mode_remains
         create_app(settings=persistent_without_keys)
 
     # Stateless mode (no DATABASE_URL) starts cleanly without encryption keys for Task 03.
-    stateless_app = create_app(settings=Settings(database_url=None))
+    from tests.auth_helpers import override_actor
+
+    stateless_app = override_actor(create_app(settings=Settings(database_url=None)))
     with TestClient(stateless_app) as client:
         assert client.get("/health").status_code == 200
         resp = client.post(

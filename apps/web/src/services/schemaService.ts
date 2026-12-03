@@ -9,9 +9,11 @@ import type {
   SchemaObjectListResponse,
 } from '../types/schema.ts'
 import {
+  buildAuthenticatedFetchInit,
   isAbortError,
   isPlainRecord,
   normalizeApiErrorCode,
+  notifyUnauthorizedIfNeeded,
   resolveTimeoutMs,
   sanitizeApiMessage,
 } from './apiClientUtils.ts'
@@ -176,8 +178,12 @@ async function requestSchemaJson<T>(
       fetchInit.body = JSON.stringify(init.bodyPayload)
     }
 
-    const response = await fetcher(buildApiUrl(path), fetchInit)
+    const response = await fetcher(
+      buildApiUrl(path),
+      buildAuthenticatedFetchInit(fetchInit),
+    )
     if (!response.ok) {
+      notifyUnauthorizedIfNeeded(response.status, path)
       await parseErrorAndThrow(response, [])
     }
 

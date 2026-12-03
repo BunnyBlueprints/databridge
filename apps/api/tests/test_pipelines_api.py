@@ -565,8 +565,10 @@ def _build_offline_app_fixture() -> tuple[Any, dict[str, Any]]:
         async def shutdown(self) -> None:
             return None
 
+    from tests.auth_helpers import override_actor
+
     pipe_repo = _InMemoryPipelineRepo()
-    app = create_app(_make_settings(), database_manager=_NoopDbManager())  # type: ignore[arg-type]
+    app = override_actor(create_app(_make_settings(), database_manager=_NoopDbManager()))  # type: ignore[arg-type]
     app.state.pipeline_service = PipelineService(
         connection_repo=_StubConnectionRepo(connections),  # type: ignore[arg-type]
         schema_repo=_StubSchemaRepo(schemas, objects),  # type: ignore[arg-type]
@@ -797,6 +799,9 @@ async def test_pipelines_api_full_lifecycle_live_postgres() -> None:
         app = create_app(settings, database_manager=DatabaseManager(settings))
         suffix = uuid.uuid4().hex[:8]
         with TestClient(app) as client:
+            from tests.auth_helpers import login_live_test_client
+
+            login_live_test_client(client, app)
             # 1. Create source PostgreSQL & destination MySQL connections
             src_res = client.post(
                 "/api/v1/connections",

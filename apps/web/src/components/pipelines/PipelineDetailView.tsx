@@ -11,7 +11,9 @@ import {
   RefreshCw,
 } from 'lucide-react'
 import { Link } from 'react-router-dom'
+import { PERMISSIONS } from '../../types/auth.ts'
 import type { ConnectorCapability, PipelineRecord } from '../../types/pipeline.ts'
+import { useAuth } from '../auth/AuthContext.tsx'
 import { Badge } from '../ui/Badge.tsx'
 import { Button } from '../ui/Button.tsx'
 import { Card, CardContent, CardHeader, CardTitle } from '../ui/Card.tsx'
@@ -67,6 +69,9 @@ export function PipelineDetailView({
   onArchiveRequest,
   onReloadLatest,
 }: PipelineDetailViewProps) {
+  const { hasPermission } = useAuth()
+  const canWritePipelines = hasPermission(PERMISSIONS.PIPELINES_WRITE)
+  const canRunPipelines = hasPermission(PERMISSIONS.RUNS_EXECUTE)
   const statusBadge = getPipelineStatusDisplay(
     pipeline.status,
     pipeline.isEnabled,
@@ -133,69 +138,77 @@ export function PipelineDetailView({
             />
             <span>Refresh</span>
           </Button>
-          <Button
-            variant="secondary"
-            size="sm"
-            disabled={isArchived || isBusy}
-            onClick={onEdit}
-            title={
-              isArchived
-                ? 'Archived pipelines cannot be edited'
-                : 'Edit pipeline definition'
-            }
-            className="dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200"
-          >
-            <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
-            <span>Edit</span>
-          </Button>
-          <Button
-            variant="secondary"
-            size="sm"
-            disabled={isArchived || isBusy || cannotEnableInvalid}
-            onClick={onToggleEnabled}
-            title={
-              cannotEnableInvalid
-                ? 'Invalid pipelines cannot be enabled until validation passes'
-                : pipeline.isEnabled
-                  ? 'Disable pipeline'
-                  : 'Enable pipeline'
-            }
-            className="dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200"
-          >
-            <Power className="h-3.5 w-3.5" aria-hidden="true" />
-            <span>{pipeline.isEnabled ? 'Disable' : 'Enable'}</span>
-          </Button>
-          <Button
-            variant="secondary"
-            size="sm"
-            disabled={isArchived || isBusy}
-            onClick={onValidate}
-            className="dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200"
-          >
-            <span>{isValidating ? 'Validating…' : 'Revalidate'}</span>
-          </Button>
-          <Button
-            variant="primary"
-            size="sm"
-            disabled={!runEligibility.canRun || isBusy}
-            onClick={onRunPipeline}
-            title={
-              runEligibility.reason ?? 'Execute a manual full-load sync run'
-            }
-          >
-            <Play className="h-3.5 w-3.5" aria-hidden="true" />
-            <span>Run Pipeline</span>
-          </Button>
-          <Button
-            variant="ghost"
-            size="sm"
-            disabled={isArchived || isBusy}
-            onClick={onArchiveRequest}
-            className="text-amber-700 hover:bg-amber-50 hover:text-amber-800 dark:text-amber-400 dark:hover:bg-amber-950/30"
-          >
-            <Archive className="h-3.5 w-3.5" aria-hidden="true" />
-            <span>Archive</span>
-          </Button>
+          {canWritePipelines && (
+            <>
+              <Button
+                variant="secondary"
+                size="sm"
+                disabled={isArchived || isBusy}
+                onClick={onEdit}
+                title={
+                  isArchived
+                    ? 'Archived pipelines cannot be edited'
+                    : 'Edit pipeline definition'
+                }
+                className="dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200"
+              >
+                <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>Edit</span>
+              </Button>
+              <Button
+                variant="secondary"
+                size="sm"
+                disabled={isArchived || isBusy || cannotEnableInvalid}
+                onClick={onToggleEnabled}
+                title={
+                  cannotEnableInvalid
+                    ? 'Invalid pipelines cannot be enabled until validation passes'
+                    : pipeline.isEnabled
+                      ? 'Disable pipeline'
+                      : 'Enable pipeline'
+                }
+                className="dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200"
+              >
+                <Power className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>{pipeline.isEnabled ? 'Disable' : 'Enable'}</span>
+              </Button>
+              <Button
+                variant="secondary"
+                size="sm"
+                disabled={isArchived || isBusy}
+                onClick={onValidate}
+                className="dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200"
+              >
+                <span>{isValidating ? 'Validating…' : 'Revalidate'}</span>
+              </Button>
+            </>
+          )}
+          {canRunPipelines && (
+            <Button
+              variant="primary"
+              size="sm"
+              disabled={!runEligibility.canRun || isBusy}
+              onClick={onRunPipeline}
+              title={
+                runEligibility.reason ?? 'Execute a manual full-load sync run'
+              }
+            >
+              <Play className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>Run Pipeline</span>
+            </Button>
+          )}
+          {canWritePipelines && (
+            <Button
+              variant="ghost"
+              size="sm"
+              disabled={isArchived || isBusy}
+              onClick={onArchiveRequest}
+              className="text-amber-700 hover:bg-amber-50 hover:text-amber-800 dark:text-amber-400 dark:hover:bg-amber-950/30"
+            >
+              <Archive className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>Archive</span>
+            </Button>
+          )}
         </div>
       </div>
 

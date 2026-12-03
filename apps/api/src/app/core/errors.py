@@ -103,6 +103,7 @@ def _format_validation_error_summary(
     *,
     is_mapping_route: bool = False,
     is_pipeline_route: bool = False,
+    is_auth_route: bool = False,
 ) -> tuple[ConnectionTestErrorCode, str, int]:
     """Derive a safe error code, message, and HTTP status without exposing input values."""
     errors = exc.errors()
@@ -114,7 +115,7 @@ def _format_validation_error_summary(
                 status.HTTP_400_BAD_REQUEST,
             )
 
-    if not is_mapping_route and not is_pipeline_route:
+    if not is_mapping_route and not is_pipeline_route and not is_auth_route:
         for err in errors:
             loc = err.get("loc", ())
             err_type = str(err.get("type", ""))
@@ -129,7 +130,9 @@ def _format_validation_error_summary(
     # Extract only safe field locations and sanitized messages; never include `input`.
     safe_details: list[str] = []
     mapped_error_code: ConnectionTestErrorCode | str = (
-        "INVALID_PIPELINE_CONFIG" if is_pipeline_route else "INVALID_CONFIGURATION"
+        "INVALID_PIPELINE_CONFIG"
+        if is_pipeline_route
+        else ("INVALID_REQUEST" if is_auth_route else "INVALID_CONFIGURATION")
     )
     for err in errors[:3]:
         loc_parts = [str(part) for part in err.get("loc", ()) if part != "body"]
@@ -164,6 +167,8 @@ def _format_validation_error_summary(
         prefix = "Invalid mapping request"
     elif is_pipeline_route:
         prefix = "Invalid pipeline configuration"
+    elif is_auth_route:
+        prefix = "Invalid authentication or user request"
     else:
         prefix = "Invalid connection configuration"
     summary = "; ".join(safe_details) if safe_details else f"{prefix}."
@@ -247,10 +252,16 @@ async def validation_exception_handler(
     is_pipeline_route = request.url.path.startswith(
         "/api/v1/pipelines"
     ) or request.url.path.startswith("/api/v1/runs")
+    is_auth_route = (
+        request.url.path.startswith("/api/v1/auth")
+        or request.url.path.startswith("/api/v1/users")
+        or request.url.path.startswith("/api/v1/security")
+    )
     error_code, message, http_status = _format_validation_error_summary(
         exc,
         is_mapping_route=is_mapping_route,
         is_pipeline_route=is_pipeline_route,
+        is_auth_route=is_auth_route,
     )
     fallback = (
         "Invalid mapping request."
@@ -258,7 +269,11 @@ async def validation_exception_handler(
         else (
             "Invalid pipeline configuration."
             if is_pipeline_route
-            else "Invalid connection configuration."
+            else (
+                "Invalid authentication or user request."
+                if is_auth_route
+                else "Invalid connection configuration."
+            )
         )
     )
     return _build_api_error_response(

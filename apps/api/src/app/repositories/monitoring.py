@@ -136,6 +136,7 @@ class MonitoringRepository(BaseRepository):
         ).replace("__WHERE__", where_sql)
         list_sql = (
             "SELECT __SEL__ FROM sync_runs r JOIN pipelines p ON p.id = r.pipeline_id "
+            "LEFT JOIN users u_init ON u_init.id = r.initiated_by_user_id "
             "WHERE __WHERE__ ORDER BY __SORT__ __DIR__, r.id __DIR__ LIMIT %s OFFSET %s"
         )
         list_sql = (

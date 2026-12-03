@@ -642,9 +642,13 @@ def test_create_get_list_update_delete_mapping_lifecycle() -> None:
     """Exercise full mapping CRUD, rule preservation/replacement, and search filters."""
     stub = _MappingInMemoryDbConn()
     src_conn_id, dst_conn_id, src_fp, dst_fp = _seed_source_and_dest(stub)
-    app = create_app(
-        settings=_make_app_settings(),
-        database_manager=_InMemoryMappingDbManager(stub),  # type: ignore[arg-type]
+    from tests.auth_helpers import override_actor
+
+    app = override_actor(
+        create_app(
+            settings=_make_app_settings(),
+            database_manager=_InMemoryMappingDbManager(stub),  # type: ignore[arg-type]
+        )
     )
 
     with TestClient(app, raise_server_exceptions=False) as client:
@@ -837,9 +841,13 @@ def test_mapping_validation_and_reference_error_cases() -> None:
     src_conn_id, dst_conn_id, src_fp, _dst_fp = _seed_source_and_dest(stub)
     undiscovered_conn_id = stub.seed_connection(name="undiscovered", connector_type="CSV")
 
-    app = create_app(
-        settings=_make_app_settings(),
-        database_manager=_InMemoryMappingDbManager(stub),  # type: ignore[arg-type]
+    from tests.auth_helpers import override_actor
+
+    app = override_actor(
+        create_app(
+            settings=_make_app_settings(),
+            database_manager=_InMemoryMappingDbManager(stub),  # type: ignore[arg-type]
+        )
     )
 
     with TestClient(app, raise_server_exceptions=False) as client:
@@ -1227,6 +1235,9 @@ async def test_live_postgres16_mapping_crud_and_connection_restrict() -> None:
 
         app = create_app(settings=settings, database_manager=manager)
         with TestClient(app, raise_server_exceptions=False) as client:
+            from tests.auth_helpers import login_live_test_client
+
+            login_live_test_client(client, app)
             creds_payload: dict[str, Any] = {"username": username}
             if password_str:
                 creds_payload["password"] = password_str

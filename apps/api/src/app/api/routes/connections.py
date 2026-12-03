@@ -5,6 +5,8 @@ from typing import Annotated
 from fastapi import APIRouter, Body, Depends, Query, Request, Response, status
 from fastapi.responses import JSONResponse
 
+from app.api.dependencies.auth import get_auth_service, require_permission
+from app.core.authz import PERM_CONNECTIONS_MANAGE, PERM_CONNECTIONS_READ
 from app.schemas.connection_test import ConnectionTestRequest, ConnectionTestResult, ConnectorType
 from app.schemas.connections import (
     ApiErrorResponse,
@@ -15,6 +17,7 @@ from app.schemas.connections import (
     SavedConnectionTestRequest,
     UpdateConnectionRequest,
 )
+from app.services.auth_service import AuthenticatedActor, AuthService
 from app.services.connection_service import ConnectionService
 from app.services.connection_test_service import ConnectionTestService
 
@@ -77,6 +80,7 @@ def get_connection_service(request: Request) -> ConnectionService:
 )
 async def test_connection(
     payload: ConnectionTestRequest,
+    _actor: AuthenticatedActor = Depends(require_permission(PERM_CONNECTIONS_MANAGE)),  # noqa: B008
     service: ConnectionTestService = Depends(get_connection_test_service),  # noqa: B008
 ) -> JSONResponse:
     """Validate and dispatch a stateless connection test request."""
@@ -107,10 +111,26 @@ async def test_connection(
 )
 async def create_connection(
     payload: CreateConnectionRequest,
+    actor: AuthenticatedActor = Depends(require_permission(PERM_CONNECTIONS_MANAGE)),  # noqa: B008
     service: ConnectionService = Depends(get_connection_service),  # noqa: B008
+    auth_service: AuthService = Depends(get_auth_service),  # noqa: B008
 ) -> ConnectionResponse:
     """Create a persistent connection and encrypt credentials when supplied."""
-    return await service.create_connection(payload)
+    created = await service.create_connection(payload)
+    await auth_service.record_audit_best_effort(
+        actor_user_id=actor.user_id_str,
+        actor_email=actor.user.email,
+        actor_type="user",
+        event_type="connection.created",
+        target_resource_type="connection",
+        target_resource_id=str(created.id),
+        outcome="success",
+        context={
+            "connectorType": created.type,
+            "credentialsConfigured": bool(getattr(payload, "credentials", None)),
+        },
+    )
+    return created
 
 
 @router.get(
@@ -128,6 +148,7 @@ async def list_connections(
     q: str | None = Query(default=None, max_length=120),
     limit: int = Query(default=50, ge=1, le=200),
     offset: int = Query(default=0, ge=0),
+    _actor: AuthenticatedActor = Depends(require_permission(PERM_CONNECTIONS_READ)),  # noqa: B008
     service: ConnectionService = Depends(get_connection_service),  # noqa: B008
 ) -> ConnectionListResponse:
     """List saved non-secret connection records with optional filters."""
@@ -152,6 +173,7 @@ async def list_connections(
 )
 async def get_connection(
     connection_id: str,
+    _actor: AuthenticatedActor = Depends(require_permission(PERM_CONNECTIONS_READ)),  # noqa: B008
     service: ConnectionService = Depends(get_connection_service),  # noqa: B008
 ) -> ConnectionResponse:
     """Return one safe, non-secret connection record by ID."""
@@ -173,10 +195,29 @@ async def get_connection(
 async def update_connection(
     connection_id: str,
     payload: UpdateConnectionRequest,
+    actor: AuthenticatedActor = Depends(require_permission(PERM_CONNECTIONS_MANAGE)),  # noqa: B008
     service: ConnectionService = Depends(get_connection_service),  # noqa: B008
+    auth_service: AuthService = Depends(get_auth_service),  # noqa: B008
 ) -> ConnectionResponse:
     """Update connection metadata/configuration and keep, replace, or clear credentials."""
-    return await service.update_connection(connection_id, payload)
+    updated = await service.update_connection(connection_id, payload)
+    cred_action = getattr(payload, "credentialAction", "keep")
+    event_type = (
+        "connection.credentials_changed"
+        if cred_action in ("replace", "clear")
+        else "connection.updated"
+    )
+    await auth_service.record_audit_best_effort(
+        actor_user_id=actor.user_id_str,
+        actor_email=actor.user.email,
+        actor_type="user",
+        event_type=event_type,
+        target_resource_type="connection",
+        target_resource_id=str(updated.id),
+        outcome="success",
+        context={"connectorType": updated.type, "credentialAction": cred_action},
+    )
+    return updated
 
 
 @router.delete(
@@ -191,10 +232,22 @@ async def update_connection(
 )
 async def delete_connection(
     connection_id: str,
+    actor: AuthenticatedActor = Depends(require_permission(PERM_CONNECTIONS_MANAGE)),  # noqa: B008
     service: ConnectionService = Depends(get_connection_service),  # noqa: B008
+    auth_service: AuthService = Depends(get_auth_service),  # noqa: B008
 ) -> Response:
     """Atomically delete a connection record and its encrypted credential vault entry."""
     await service.delete_connection(connection_id)
+    await auth_service.record_audit_best_effort(
+        actor_user_id=actor.user_id_str,
+        actor_email=actor.user.email,
+        actor_type="user",
+        event_type="connection.deleted",
+        target_resource_type="connection",
+        target_resource_id=connection_id,
+        outcome="success",
+        context={},
+    )
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
@@ -221,6 +274,7 @@ async def delete_connection(
 async def test_saved_connection(
     connection_id: str,
     payload: SavedConnectionTestRequest | None = Body(default=None),  # noqa: B008
+    _actor: AuthenticatedActor = Depends(require_permission(PERM_CONNECTIONS_MANAGE)),  # noqa: B008
     service: ConnectionService = Depends(get_connection_service),  # noqa: B008
 ) -> JSONResponse:
     """Test a persisted connection by ID without exposing decrypted credentials."""

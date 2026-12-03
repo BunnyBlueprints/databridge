@@ -162,7 +162,7 @@ jobs:
           npm ci
           npx playwright install --with-deps chromium
 
-      - name: Run Task 12 Browser E2E Suite
+      - name: Run Task 13 Browser E2E Suite
         env:
           DATABASE_URL: postgresql://databridge:ci_postgres_password@127.0.0.1:5432/databridge_e2e
-        run: bash scripts/run_task12_e2e.sh
+        run: bash scripts/run_task13_e2e.sh

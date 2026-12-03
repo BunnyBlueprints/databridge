@@ -106,6 +106,12 @@ export interface SyncRunRecord {
   scheduledJobId?: string | null
   scheduledFor?: string | null
   dispatchDelayMs?: number | null
+  initiatedByUserId?: string | null
+  initiatedByType?: 'user' | 'scheduler' | 'system' | null
+  initiatedByEmail?: string | null
+  cancelledByUserId?: string | null
+  recoveredByUserId?: string | null
+  recoveredByType?: 'user' | 'system' | null
   cancelRequestedAt: string | null
   startedAt: string | null
   finishedAt: string | null

@@ -2,7 +2,7 @@
 
 Open-source data integration and scheduled batch synchronization engine with encrypted credential storage, schema discovery, field mapping, checkpointed reliability, lease-fenced recovery, and run observability.
 
-> **Deployment Security Boundary:** DataBridge v0.1.0 **does not include user authentication, sessions, or multi-tenant workspace RBAC**. Deploy behind a trusted private network, reverse-proxy SSO/basic-auth gateway, or loopback bind (`127.0.0.1`). Never expose the unauthenticated API directly to the public internet.
+> **Authentication & Deployment Security Boundary:** DataBridge implements single-organization, multi-user authentication (Argon2id passwords, HttpOnly server-side sessions in PostgreSQL, double-submit CSRF + trusted Origin checks, and `admin` / `operator` / `viewer` RBAC). No default admin credentials exist—provision the first administrator via `python -m app.cli.users create-admin`. Production deployments (`APP_ENV=production`) must serve over HTTPS with `AUTH_COOKIE_SECURE=true` and explicit `AUTH_TRUSTED_ORIGINS` / `CORS_ALLOWED_ORIGINS`. DataBridge does not implement SaaS multi-tenant workspace isolation.
 
 ## Implemented Capabilities
 
@@ -26,7 +26,7 @@ Open-source data integration and scheduled batch synchronization engine with enc
 ```text
 databridge/
 ├── apps/
-│   ├── api/                 # FastAPI backend, execution engine, scheduler, Alembic-free SQL migrations (0001..0012)
+│   ├── api/                 # FastAPI backend, auth/RBAC, execution engine, scheduler, SQL migrations (0001..0013)
 │   ├── web/                 # React 19 + TypeScript + Vite + Tailwind CSS v4 frontend
 │   └── worker/              # Reserved workspace placeholder (scheduling & execution run inside apps/api)
 ├── packages/shared/         # Reserved shared workspace placeholder
@@ -69,6 +69,8 @@ python3 -c 'import base64, json, os; print(json.dumps({"k1": base64.b64encode(os
 
 uv sync --dev
 uv run python -m app.db.cli migrate
+# Provision initial administrator interactively (hidden getpass prompt, no default credentials)
+uv run python -m app.cli.users create-admin
 uv run uvicorn app.main:app --app-dir src --host 127.0.0.1 --port 8000 --reload
 ```
 
@@ -110,11 +112,12 @@ cd apps/api && uv run ruff format --check src tests && uv run ruff check src tes
 cd apps/web && npm run lint && npm run test && npx tsc --noEmit && npm run build
 
 # End-to-end Playwright suite (starts temporary PG16 + FastAPI + Vite preview automatically if DATABASE_URL unset)
-bash scripts/run_task12_e2e.sh
+bash scripts/run_task13_e2e.sh
 ```
 
 ## Documentation
 
+- [Task 13 Authentication, Authorization & Access Control Architecture](docs/TASK_13_AUTHENTICATION_AUTHORIZATION_ARCHITECTURE.md)
 - [Task 12 Release Readiness & Architecture Summary](docs/TASK_12_INTEGRATION_HARDENING_RELEASE_READINESS.md)
 - [Pipelines Usage Guide](docs/PIPELINES_USAGE.md)
 - [API Configuration & Encryption Reference](apps/api/README.md)

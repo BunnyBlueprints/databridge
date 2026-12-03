@@ -8,7 +8,9 @@ set -euo pipefail
 # Notes:
 # - Backs up ONLY the internal DataBridge metadata PostgreSQL database
 #   (connections, encrypted credentials, discovered schemas, mappings, pipelines,
-#   cursors, sync_runs, checkpoints, execution logs, schedules, jobs, worker state).
+#   cursors, sync_runs, checkpoints, execution logs, schedules, jobs, worker state,
+#   users, password hashes, and security_audit_events).
+# - Note: auth_sessions rows are invalidated automatically on restore.
 # - Does NOT back up external source or destination databases.
 # - Store CREDENTIAL_ENCRYPTION_KEYS and CREDENTIAL_ACTIVE_KEY_ID separately;
 #   encrypted credentials in connection_credentials require the original keyring.

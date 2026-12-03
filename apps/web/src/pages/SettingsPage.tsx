@@ -9,6 +9,9 @@ import {
   Moon,
   Trash2,
 } from 'lucide-react'
+import { Link } from 'react-router-dom'
+import { useAuth } from '../components/auth/AuthContext'
+import { getRoleDisplayLabel } from '../components/auth/authRouting'
 import { useWorkspace } from '../components/layout/WorkspaceContext'
 import { Badge } from '../components/ui/Badge'
 import { Button } from '../components/ui/Button'
@@ -24,6 +27,7 @@ import { getConnectorCapabilities } from '../services/pipelineService'
 import { requestRunJson } from '../services/runService'
 import { getSchedulerStatus } from '../services/scheduleService'
 import { isAbortError } from '../services/apiClientUtils'
+import { PERMISSIONS } from '../types/auth'
 import type { LogRetentionCleanupResponse } from '../types/monitoring'
 import type { ConnectorCapability } from '../types/pipeline'
 import type { SchedulerHealthResponse } from '../types/schedule'
@@ -36,6 +40,8 @@ interface DatabaseHealthStatus {
 
 export function SettingsPage() {
   const { theme, setTheme } = useWorkspace()
+  const { user, hasPermission } = useAuth()
+  const canManageRetention = hasPermission(PERMISSIONS.MONITORING_RETENTION)
   const [dbHealth, setDbHealth] = useState<DatabaseHealthStatus | null>(null)
   const [schedulerHealth, setSchedulerHealth] =
     useState<SchedulerHealthResponse | null>(null)
@@ -142,20 +148,31 @@ export function SettingsPage() {
         </div>
       )}
 
-      <div className="rounded-lg border border-amber-200 bg-amber-50/70 p-4 text-xs text-amber-900 dark:border-amber-900/60 dark:bg-amber-950/20 dark:text-amber-200">
-        <div className="flex items-start gap-2.5">
-          <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
-          <div>
-            <div className="font-semibold">
-              Trusted Single-Operator Deployment Boundary
+      <div className="rounded-lg border border-emerald-200 bg-emerald-50/70 p-4 text-xs text-emerald-950 dark:border-emerald-900/60 dark:bg-emerald-950/20 dark:text-emerald-200">
+        <div className="flex items-start justify-between gap-3">
+          <div className="flex items-start gap-2.5">
+            <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
+            <div>
+              <div className="font-semibold">
+                Application-Level Authentication &amp; Shared Organizational RBAC
+              </div>
+              <p className="mt-1 leading-relaxed">
+                Signed in as{' '}
+                <strong>{user?.email ?? 'authenticated user'}</strong> (
+                {user ? getRoleDisplayLabel(user.role) : 'user'}). DataBridge
+                enforces Argon2id passwords, server-side HttpOnly sessions,
+                double-submit CSRF checks, and backend RBAC. Shared
+                organizational RBAC does not provide multi-tenant workspace
+                isolation.
+              </p>
             </div>
-            <p className="mt-1 leading-relaxed">
-              This open-source release does not implement authentication, RBAC,
-              or multi-tenant workspace isolation. Run DataBridge strictly on
-              localhost or a private network behind an authenticated reverse
-              proxy. Do not expose directly to the public internet.
-            </p>
           </div>
+          <Link
+            to="/change-password"
+            className="shrink-0 rounded-md border border-emerald-300 bg-white px-2.5 py-1.5 text-[11px] font-medium text-emerald-800 hover:bg-emerald-50 dark:border-emerald-800 dark:bg-zinc-900 dark:text-emerald-200"
+          >
+            Change Password
+          </Link>
         </div>
       </div>
 
@@ -271,6 +288,7 @@ export function SettingsPage() {
         </Card>
       </div>
 
+      {canManageRetention && (
       <Card className="dark:border-zinc-800 dark:bg-zinc-900">
         <CardHeader>
           <div>
@@ -369,6 +387,7 @@ export function SettingsPage() {
           )}
         </CardContent>
       </Card>
+      )}
 
       <Card className="dark:border-zinc-800 dark:bg-zinc-900">
         <CardHeader>

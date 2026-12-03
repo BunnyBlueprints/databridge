@@ -4,6 +4,8 @@ from typing import Annotated
 
 from fastapi import APIRouter, Body, Depends, Query, Request, status
 
+from app.api.dependencies.auth import require_permission
+from app.core.authz import PERM_SCHEMAS_DISCOVER, PERM_SCHEMAS_READ
 from app.schemas.connections import ApiErrorResponse
 from app.schemas.schemas import (
     DiscoverConnectionSchemaRequest,
@@ -13,6 +15,7 @@ from app.schemas.schemas import (
     SchemaObjectListResponse,
     SchemaObjectType,
 )
+from app.services.auth_service import AuthenticatedActor
 from app.services.discovery.service import SchemaDiscoveryService
 
 router = APIRouter(prefix="/api/v1/connections", tags=["Schemas"])
@@ -47,6 +50,7 @@ async def discover_connection_schema(
         DiscoverConnectionSchemaRequest,
         Body(default_factory=DiscoverConnectionSchemaRequest),
     ] = ...,  # type: ignore[assignment]
+    _actor: AuthenticatedActor = Depends(require_permission(PERM_SCHEMAS_DISCOVER)),  # noqa: B008
     service: SchemaDiscoveryService = Depends(get_schema_discovery_service),  # noqa: B008
 ) -> DiscoverSchemaResponse:
     """Trigger schema discovery and persist the latest normalized snapshot."""
@@ -65,6 +69,7 @@ async def discover_connection_schema(
 )
 async def get_connection_schema(
     connection_id: str,
+    _actor: AuthenticatedActor = Depends(require_permission(PERM_SCHEMAS_READ)),  # noqa: B008
     service: SchemaDiscoveryService = Depends(get_schema_discovery_service),  # noqa: B008
 ) -> DiscoveredSchemaResponse:
     """Return the latest persisted schema snapshot for `connection_id`."""
@@ -88,6 +93,7 @@ async def list_connection_objects(
     object_key: Annotated[str | None, Query(alias="objectKey", max_length=512)] = None,
     limit: Annotated[int, Query(ge=1, le=250)] = 100,
     offset: Annotated[int, Query(ge=0)] = 0,
+    _actor: AuthenticatedActor = Depends(require_permission(PERM_SCHEMAS_READ)),  # noqa: B008
     service: SchemaDiscoveryService = Depends(get_schema_discovery_service),  # noqa: B008
 ) -> SchemaObjectListResponse:
     """List paginated discovered schema objects without hydrating fields."""
@@ -117,6 +123,7 @@ async def get_object_fields(
     q: Annotated[str | None, Query(max_length=120)] = None,
     limit: Annotated[int, Query(ge=1, le=500)] = 200,
     offset: Annotated[int, Query(ge=0)] = 0,
+    _actor: AuthenticatedActor = Depends(require_permission(PERM_SCHEMAS_READ)),  # noqa: B008
     service: SchemaDiscoveryService = Depends(get_schema_discovery_service),  # noqa: B008
 ) -> SchemaObjectFieldsResponse:
     """Return ordered fields for one connection-owned schema object."""

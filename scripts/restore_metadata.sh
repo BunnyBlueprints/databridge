@@ -10,8 +10,9 @@ set -euo pipefail
 # - Refuses restore when SCHEDULER_ENABLED=true, live worker_instances / active sync_runs exist,
 #   or another application database client session is currently connected.
 # - Neutralizes any restored non-terminal sync_runs ('pending', 'running', 'retrying',
-#   'recovering') into 'intervention_required' and cancels pending/claimed scheduled_execution_jobs
-#   so restored state cannot auto-trigger external writes without explicit operator authorization.
+#   'recovering') into 'intervention_required', cancels pending/claimed scheduled_execution_jobs
+#   so restored state cannot auto-trigger external writes without explicit operator authorization,
+#   and invalidates all restored auth_sessions so pre-backup cookies cannot authenticate.
 # - Keep SCHEDULER_ENABLED=false and EXECUTION_AUTO_RECOVERY_ON_STARTUP=false during initial
 #   restore verification, and provide the matching CREDENTIAL_ENCRYPTION_KEYS keyring.
 
@@ -118,6 +119,10 @@ BEGIN;
 
 DO $$
 BEGIN
+  IF to_regclass('public.auth_sessions') IS NOT NULL THEN
+    DELETE FROM auth_sessions;
+  END IF;
+
   IF to_regclass('public.worker_instances') IS NOT NULL THEN
     UPDATE worker_instances
     SET status = 'stopped',
@@ -171,4 +176,5 @@ SQL
 
 echo "Metadata restore completed cleanly."
 echo "Restored non-terminal runs have been safely halted as intervention_required."
+echo "All restored authentication sessions have been invalidated; users must sign in again."
 echo "Keep SCHEDULER_ENABLED=false and EXECUTION_AUTO_RECOVERY_ON_STARTUP=false while verifying restored state."

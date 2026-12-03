@@ -1,13 +1,14 @@
 import { useEffect, useState } from 'react'
 import type { ReactNode } from 'react'
 import { Menu } from 'lucide-react'
+import { useAuth } from '../auth/AuthContext.tsx'
+import { getRoleDisplayLabel } from '../auth/authRouting.ts'
 import { Sidebar } from './Sidebar'
-import { useWorkspace } from './WorkspaceContext'
 
 export function AppShell({ children }: { children: ReactNode }) {
   const [collapsed, setCollapsed] = useState(false)
   const [mobileOpen, setMobileOpen] = useState(false)
-  const { instanceLabel } = useWorkspace()
+  const { user } = useAuth()
 
   useEffect(() => {
     if (!mobileOpen) return
@@ -79,7 +80,7 @@ export function AppShell({ children }: { children: ReactNode }) {
               className="h-1.5 w-1.5 rounded-full bg-emerald-500"
               aria-hidden="true"
             />
-            {instanceLabel}
+            {user ? `${user.displayName} (${getRoleDisplayLabel(user.role)})` : 'Authenticated'}
           </span>
         </header>
 
